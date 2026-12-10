@@ -7,7 +7,7 @@ homepage = "https://github.com/martinappberg/chimaera-plugin-hpc"
 api = "0.6"
 
 [requires]
-chimaera = ">=0.83.0"
+chimaera = ">=0.84.0"
 
 [access]
 files = "none"

@@ -21,9 +21,9 @@
 # tagged commit, which is the commit this run builds and tags. It proves the
 # files were built here from a commit on main, not that anyone reviewed the
 # commit: whoever can push to main and release ships to Chimaera's users
-# without a second look. Give this repository rulesets that keep a `v*` tag
-# from being moved or deleted and main from being force-pushed or deleted;
-# who may create a `v*` tag need not be restricted (this run creates its own):
+# without a second look. This repository's rulesets keep a `v*` tag from
+# being moved or deleted and main from being force-pushed or deleted; who may
+# create a `v*` tag is not restricted (this run creates its own), so
 # Chimaera's checks (the tagged commit is on main, the signer is this
 # workflow at that tag or on main, both files in one attestation) are what
 # stop a tag on a side commit.
