@@ -4,9 +4,11 @@
 //! they describe and stores what they answer.
 //!
 //! The rules it keeps: another host is contacted only on the user's
-//! Connect, or over an already-open master while the view is shown or an
-//! agent called a tool; never from a hook or in the background. One chain
-//! job at a time (the next step starts when one ends), and few jobs at all.
+//! Connect, or over an already-open master while the view is drawn, on a
+//! person's action, or for an agent's tool; never from a hook (a check a
+//! hook starts carries `then_read: false`) and never in the background.
+//! One chain job at a time (the next step starts when one ends), and few
+//! jobs at all.
 
 use chimaera_plugin_api::serde_json::{self, json, Value};
 use chimaera_plugin_api::{host, platform, Context, Event, Level, Plugin, ToolDef, ToolResult};
@@ -15,12 +17,12 @@ use serde::Serialize;
 
 use crate::agent;
 use crate::model::{
-    plan, Ask, Connecting, Flight, Jobs, Kind, Own, Project, Runtime, Step, OWN_ID,
+    no_slurm, plan, Ask, Connecting, Flight, Found, Jobs, Kind, Own, Project, Runtime, Step, OWN_ID,
 };
 use crate::notes::{self, About};
 use crate::slurm;
 use crate::ssh::{self, Check, Connect, Master};
-use crate::util::{self, date};
+use crate::util;
 use crate::view::{self, Row, Screen};
 
 pub struct HpcPlugin;
@@ -30,10 +32,9 @@ const PROJECT_FILE: &str = "hpc.json";
 /// What is read of a job's output: a Slurm answer can be long.
 const OUT_CAP: u32 = 4 << 20;
 const ERR_CAP: u32 = 64 << 10;
-/// Logs found, kept per HPC.
-const LOGS_KEPT: usize = 50;
-/// A view counts as shown for this long after its last render.
-const SHOWN_MS: u64 = 10 * 60_000;
+/// Why a step did not start, when that is no problem to show.
+const NOT_DUE: &str = "not due";
+const NOTHING: &str = "nothing to write";
 /// Why a Connect did not start as a job: the host has a proxy.
 const PROXIED: &str = "proxied";
 
@@ -115,22 +116,13 @@ fn runtime(cx: &Context) -> Runtime {
         .unwrap_or_default()
 }
 fn save_runtime(cx: &Context, rt: &mut Runtime) {
-    for live in rt.hpcs.values_mut() {
-        while live.logs.len() > LOGS_KEPT {
-            let first = live.logs.keys().next().cloned();
-            if let Some(k) = first {
-                live.logs.remove(&k);
-            }
-        }
-    }
     let Ok(v) = serde_json::to_value(&*rt) else {
         return;
     };
     if host::state_put(cx, "rt", &v).is_err() {
-        // Over the state cap: keep what work needs, drop what is shown only.
-        for live in rt.hpcs.values_mut() {
-            live.logs.clear();
-        }
+        // Over the state cap: keep what work needs, drop what is shown
+        // only. A tool still waiting then answers "call it again".
+        rt.logs.clear();
         rt.waits.clear();
         if let Ok(v) = serde_json::to_value(&*rt) {
             let _ = host::state_put(cx, "rt", &v);
@@ -158,16 +150,19 @@ fn spec(program: &'static str, args: Vec<String>, wall_s: u64, label: String) ->
     }
 }
 
-fn since(now: u64) -> String {
-    date(now.saturating_sub(2 * 86_400_000))
-}
-
-/// The squeue / sacct arguments that name the user here.
-fn me(own: &Own) -> Vec<String> {
-    match &own.user {
-        Some(u) => vec!["-u".into(), u.clone()],
-        None => vec!["--me".into()],
-    }
+/// The user's Connect as a job. The one place that knows how a master is
+/// opened: when the host can keep a job's process alive past the job (and
+/// unlimited), this is what changes.
+fn connect_spec(host: &str, name: &str) -> Spec {
+    // Today the master inherits the job's CPU limit (its wall time plus
+    // 30 s) and its nice level, so the longest wall time gives it the most
+    // room; agents are told it is for commands and small copies.
+    spec(
+        "ssh",
+        ssh::connect_args(host),
+        600,
+        format!("Connecting to {name}"),
+    )
 }
 
 struct Ctx<'a> {
@@ -186,11 +181,39 @@ impl Ctx<'_> {
             .map(|h| (h.host.clone(), h.name.clone()))
             .ok_or_else(|| "that HPC is no longer in this project".to_string())
     }
+
+    fn name_of(&self, hpc: &str) -> String {
+        if hpc == OWN_ID {
+            self.own.name()
+        } else {
+            self.host_of(hpc).map(|(_, n)| n).unwrap_or_default()
+        }
+    }
+}
+
+/// Where to run something over another HPC's master: its host and the
+/// socket. Err: not connected, or connected through a socket nothing may
+/// use from here.
+fn target(c: &Ctx, rt: &mut Runtime, hpc: &str) -> Result<(String, String), String> {
+    let (host, name) = c.host_of(hpc)?;
+    let live = rt.live(hpc);
+    if let Some((_, path)) = live.read_socket() {
+        return Ok((host, path));
+    }
+    if live.socket().is_some() {
+        return Err(unusable(&name));
+    }
+    Err(format!("{name} is not connected"))
+}
+
+fn unusable(name: &str) -> String {
+    format!(
+        "{name} goes through another host and its connection's socket is not known here, so nothing runs over it from here; use a terminal."
+    )
 }
 
 /// What to run for `step`. Err: it can't run now (and why).
 fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec, String> {
-    let own = &c.own;
     Ok(match step {
         Step::OwnVersion => spec(
             "squeue",
@@ -204,70 +227,6 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
             30,
             "Reading this cluster's name".into(),
         ),
-        Step::OwnUser => spec(
-            "printenv",
-            vec!["USER".into()],
-            10,
-            "Reading the user name".into(),
-        ),
-        Step::OwnHome => spec(
-            "printenv",
-            vec!["HOME".into()],
-            10,
-            "Reading the home folder".into(),
-        ),
-        Step::OwnQueue => {
-            let mut a: Vec<String> = vec!["-h".into()];
-            a.extend(me(own));
-            a.extend(["-o".into(), slurm::SQUEUE_FORMAT.into()]);
-            spec("squeue", a, 60, "Reading Slurm jobs here".into())
-        }
-        Step::OwnFinished => {
-            let mut a: Vec<String> = vec!["-n".into(), "-P".into()];
-            a.extend(me(own));
-            a.extend([
-                "-S".into(),
-                since(c.now),
-                "-E".into(),
-                "now".into(),
-                "-o".into(),
-                slurm::SACCT_FIELDS.into(),
-            ]);
-            spec("sacct", a, 60, "Reading finished Slurm jobs here".into())
-        }
-        Step::OwnAbout => {
-            let path = own
-                .about_path()
-                .ok_or("the home folder here is not known")?;
-            spec("cat", vec![path], 10, "Reading the shared HPC note".into())
-        }
-        Step::OwnMkdir => {
-            let path = own
-                .about_path()
-                .ok_or("the home folder here is not known")?;
-            let dir = path.trim_end_matches("/hpc-about.md").to_string();
-            spec(
-                "mkdir",
-                vec!["-p".into(), dir],
-                10,
-                "Making ~/.chimaera".into(),
-            )
-        }
-        Step::OwnWrite => {
-            let path = own
-                .about_path()
-                .ok_or("the home folder here is not known")?;
-            let mut a = about(c.cx, OWN_ID);
-            if !a.waiting() {
-                return Err("nothing to write".into());
-            }
-            let current = a.text.clone();
-            let text = a.prepare(&current)?;
-            save_about(c.cx, OWN_ID, &a);
-            let mut s = spec("tee", vec![path], 10, "Saving the shared HPC note".into());
-            s.stdin = Some(format!("{text}\n"));
-            s
-        }
         Step::Resolve { hpc } => {
             let (host, name) = c.host_of(hpc)?;
             spec(
@@ -277,7 +236,7 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
                 format!("Reading the ssh config for {name}"),
             )
         }
-        Step::Check { hpc, master } => {
+        Step::Check { hpc, master, .. } => {
             let (host, name) = c.host_of(hpc)?;
             let r = rt.live(hpc).resolved.clone().unwrap_or_default();
             spec(
@@ -293,14 +252,7 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
                 return Err(PROXIED.into());
             }
             rt.live(hpc).connect = Some(Connecting::Running);
-            // The master inherits the job's CPU limit (its wall time plus
-            // 30 s), so the longest wall time gives it the most room.
-            spec(
-                "ssh",
-                ssh::connect_args(&host),
-                600,
-                format!("Connecting to {name}"),
-            )
+            connect_spec(&host, &name)
         }
         Step::Disconnect { hpc } => {
             let (host, name) = c.host_of(hpc)?;
@@ -318,40 +270,67 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
             )
         }
         Step::Read { hpc } => {
-            let (host, name) = c.host_of(hpc)?;
-            let (_, path, guard) = rt
-                .live(hpc)
-                .socket()
-                .ok_or(format!("{name} is not connected"))?;
-            let remote = ssh::wrap(&ssh::read_script(marker, &since(c.now)));
-            spec(
-                "ssh",
-                ssh::over_master_args(&path, guard, &host, &remote),
-                90,
-                format!("Reading {name}"),
-            )
+            // The floor is checked again as the read starts: a read queued
+            // a while ago may no longer be due.
+            if !rt.live(hpc).read_due(c.now) {
+                return Err(NOT_DUE.into());
+            }
+            let script = ssh::read_script(marker);
+            let mut s = if hpc == OWN_ID {
+                spec(
+                    "sh",
+                    vec!["-s".into()],
+                    90,
+                    "Reading Slurm and the shared note here".into(),
+                )
+            } else {
+                let (host, path) = target(c, rt, hpc)?;
+                spec(
+                    "ssh",
+                    ssh::over_master_args(&path, &host, ssh::READ_COMMAND),
+                    90,
+                    format!("Reading {}", c.name_of(hpc)),
+                )
+            };
+            s.stdin = Some(script);
+            s
         }
         Step::Write { hpc } => {
-            let (host, name) = c.host_of(hpc)?;
-            let (_, path, guard) = rt
-                .live(hpc)
-                .socket()
-                .ok_or(format!("{name} is not connected"))?;
             let mut a = about(c.cx, hpc);
-            if !a.waiting() {
-                return Err("nothing to write".into());
+            if !a.writable() {
+                return Err(NOTHING.into());
             }
-            let current = a.text.clone();
-            let text = a.prepare(&current)?;
+            // Where it goes first, so a refusal leaves nothing in flight.
+            let place = if hpc == OWN_ID {
+                None
+            } else {
+                Some(target(c, rt, hpc)?)
+            };
+            let (text, expect) = a.prepare()?;
+            if !util::valid_sum(&expect) {
+                a.failed();
+                save_about(c.cx, hpc, &a);
+                return Err("the note's checksum was not understood".into());
+            }
             save_about(c.cx, hpc, &a);
-            let remote = ssh::wrap(&ssh::write_script(marker));
-            let mut s = spec(
-                "ssh",
-                ssh::over_master_args(&path, guard, &host, &remote),
-                60,
-                format!("Saving the note on {name}"),
-            );
-            s.stdin = Some(format!("{text}\n"));
+            // The note goes on stdin, so the script goes on the command
+            // line (quoted whole; it holds no single quote and no newline).
+            let script = ssh::write_script(marker, &expect);
+            let mut s = match place {
+                None => spec(
+                    "sh",
+                    vec!["-c".into(), script],
+                    30,
+                    "Saving the shared note here".into(),
+                ),
+                Some((host, path)) => spec(
+                    "ssh",
+                    ssh::over_master_args(&path, &host, &ssh::wrap(&script)),
+                    60,
+                    format!("Saving the note on {}", c.name_of(hpc)),
+                ),
+            };
+            s.stdin = Some(notes::wire(&text));
             s
         }
         Step::Cancel { hpc, job } | Step::Log { hpc, job } => {
@@ -372,15 +351,12 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
             if hpc == OWN_ID {
                 spec(program, args, 30, label)
             } else {
-                let (host, name) = c.host_of(hpc)?;
-                let (_, path, guard) = rt
-                    .live(hpc)
-                    .socket()
-                    .ok_or(format!("{name} is not connected"))?;
+                let (host, path) = target(c, rt, hpc)?;
+                // The id is digits and `_` only (checked above).
                 let remote = format!("{program} {}", args.join(" "));
                 spec(
                     "ssh",
-                    ssh::over_master_args(&path, guard, &host, &remote),
+                    ssh::over_master_args(&path, &host, &remote),
                     30,
                     label,
                 )
@@ -411,7 +387,18 @@ fn start(
     if let Some(stdin) = s.stdin {
         job["stdin"] = json!(stdin);
     }
-    let id = platform::job_start(c.cx, &job)?;
+    let id = match platform::job_start(c.cx, &job) {
+        Ok(id) => id,
+        Err(e) => {
+            // A write prepared for this job is not on its way after all.
+            if let Step::Write { hpc } = &step {
+                let mut a = about(c.cx, hpc);
+                a.failed();
+                save_about(c.cx, hpc, &a);
+            }
+            return Err(e);
+        }
+    };
     rt.started(Flight {
         job: id.clone(),
         step,
@@ -455,22 +442,50 @@ fn outcome(cx: &Context, job: &str) -> Option<Outcome> {
     })
 }
 
-fn last_words(text: &str) -> String {
-    let l = text
-        .lines()
-        .map(str::trim)
-        .rfind(|l| !l.is_empty())
-        .unwrap_or("");
-    util::clip(l, 300).to_string()
-}
-
-/// A read over a master failed because the master is gone (the guard made
+/// A run over a master failed because the master is gone (the guard made
 /// ssh stop instead of connecting).
 fn master_gone(stderr: &str) -> bool {
     stderr.contains("Connection closed by UNKNOWN")
         || stderr.contains("Control socket connect")
         || stderr.contains("ProxyCommand")
         || stderr.contains("kex_exchange_identification")
+}
+
+fn set_problem(rt: &mut Runtime, hpc: &str, stderr: &str) {
+    let (head, detail) = ssh::plain_error(stderr);
+    let live = rt.live(hpc);
+    live.problem = Some(head);
+    live.detail = detail;
+}
+
+fn clear_problem(rt: &mut Runtime, hpc: &str) {
+    let live = rt.live(hpc);
+    live.problem = None;
+    live.detail = None;
+}
+
+/// The master a run went over is gone: say so by state, not as a problem.
+fn lost_master(rt: &mut Runtime, hpc: &str, now: u64) {
+    let live = rt.live(hpc);
+    if let Some(m) = live.master() {
+        live.saw(m, false, now);
+    }
+    live.problem = None;
+    live.detail = None;
+}
+
+/// After a shared-note change: read it first if it never was (a write
+/// replaces only the text it was read as), else write it where it can be.
+fn write_about_soon(rt: &mut Runtime, a: &About, hpc: &str) {
+    let reachable = hpc == OWN_ID || rt.live(hpc).read_socket().is_some();
+    if !reachable {
+        return;
+    }
+    if a.sum.is_none() {
+        rt.enqueue(Step::Read { hpc: hpc.into() });
+    } else if a.writable() {
+        rt.enqueue(Step::Write { hpc: hpc.into() });
+    }
 }
 
 /// What a finished job means; queues the chain's next steps.
@@ -482,276 +497,133 @@ fn digest(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: Outcome) {
     match &f.step {
         Step::OwnVersion => {
             if ok && o.stdout.to_ascii_lowercase().contains("slurm") {
+                c.own.done = true;
                 c.own.slurm = true;
-                for s in [Step::OwnConfig, Step::OwnUser, Step::OwnHome] {
-                    rt.enqueue(s);
-                }
-            } else {
+                save_own(cx, &c.own);
+            } else if no_slurm(o.exit, &o.stderr) {
                 c.own = Own {
                     done: true,
                     ..Own::default()
                 };
+                save_own(cx, &c.own);
             }
-            save_own(cx, &c.own);
+            // Else (a timeout, a refusal): nothing is concluded; the next
+            // drawing of the view asks again.
         }
         Step::OwnConfig => {
-            c.own.cluster = slurm::cluster_name(&o.stdout);
-            save_own(cx, &c.own);
-        }
-        Step::OwnUser => {
-            let u = o.stdout.trim();
-            if ok
-                && !u.is_empty()
-                && u.len() < 64
-                && u.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                c.own.user = Some(u.to_string());
-            }
-            save_own(cx, &c.own);
-        }
-        Step::OwnHome => {
-            let h = o.stdout.trim();
-            if ok && h.starts_with('/') && !h.contains('\n') {
-                c.own.home = Some(h.to_string());
-            }
-            c.own.done = true;
-            save_own(cx, &c.own);
-            if shown(rt, now) {
-                for s in [Step::OwnQueue, Step::OwnFinished, Step::OwnAbout] {
-                    rt.enqueue(s);
-                }
-            }
-        }
-        Step::OwnQueue => {
-            let mut j = jobs(cx, OWN_ID);
-            let (queue, mut errors) = slurm::parse_squeue(&o.stdout);
-            errors.extend(
-                o.stderr
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .take(2)
-                    .map(str::to_string),
-            );
-            if ok || !queue.is_empty() {
-                j.queue = queue;
-                j.queue_ms = Some(now);
-            }
-            j.problem = if ok {
-                None
-            } else {
-                errors
-                    .first()
-                    .cloned()
-                    .or(Some("squeue did not answer".into()))
-            };
-            save_jobs(cx, OWN_ID, &j);
-        }
-        Step::OwnFinished => {
-            let mut j = jobs(cx, OWN_ID);
-            let s = slurm::parse_sacct(&format!("{}\n{}", o.stdout, o.stderr));
-            j.accounting_off = s.accounting_off;
-            if ok || !s.jobs.is_empty() || s.accounting_off {
-                j.finished = s.jobs;
-                j.finished_ms = Some(now);
-            }
-            if !ok && !s.accounting_off && j.problem.is_none() {
-                j.problem = s.errors.first().cloned();
-            }
-            save_jobs(cx, OWN_ID, &j);
-        }
-        Step::OwnAbout => {
-            let mut a = about(cx, OWN_ID);
+            c.own.config_tried = true;
             if ok {
-                a.read(&o.stdout, now);
-            } else if o.stderr.contains("No such file") {
-                a.read("", now);
-            } else {
-                a.problem = Some(format!(
-                    "The shared note could not be read: {}",
-                    last_words(&o.stderr)
-                ));
+                c.own.cluster = slurm::cluster_name(&o.stdout);
             }
-            let write = a.waiting() && a.read_ms == Some(now);
-            save_about(cx, OWN_ID, &a);
-            if write {
-                rt.enqueue(Step::OwnMkdir);
-                rt.enqueue(Step::OwnWrite);
-            }
-        }
-        Step::OwnMkdir => {}
-        Step::OwnWrite => {
-            let mut a = about(cx, OWN_ID);
-            let expect = a.sending.as_ref().map(|s| s.expect.clone());
-            if ok {
-                a.written(expect.as_deref(), now);
-            } else {
-                a.written(None, now);
-                a.problem = Some(format!(
-                    "The shared note could not be saved: {}",
-                    last_words(&o.stderr)
-                ));
-            }
-            save_about(cx, OWN_ID, &a);
+            save_own(cx, &c.own);
         }
         Step::Resolve { .. } => {
             let live = rt.live(&hpc);
             live.resolved = Some(ssh::parse_resolved(&o.stdout));
             live.resolved_ms = now;
             if !ok {
-                live.problem = Some(last_words(&o.stderr)).filter(|s| !s.is_empty());
+                set_problem(rt, &hpc, &o.stderr);
             }
         }
-        Step::Check { master, .. } => {
-            // A read follows a check only while the view is shown: a check
-            // a hook started never leads to another host.
-            let view_open = shown(rt, now);
-            let live = rt.live(&hpc);
+        Step::Check {
+            master, then_read, ..
+        } => {
+            let name = c.name_of(&hpc);
             match ssh::classify_check(o.exit, &o.stderr) {
                 Check::Live => {
+                    let live = rt.live(&hpc);
                     live.saw(*master, true, now);
                     if !matches!(live.connect, Some(Connecting::Running)) {
                         live.connect = None;
                     }
-                    if f.chain && view_open && live.want_read && live.read_due(now) {
-                        live.want_read = false;
+                    if live.read_socket().is_none() {
+                        live.problem = Some(unusable(&name));
+                        live.detail = None;
+                    } else if *then_read && live.read_due(now) {
                         rt.enqueue(Step::Read { hpc: hpc.clone() });
                     }
                 }
                 other => {
-                    live.saw(*master, false, now);
-                    if let Check::Failed(why) = other {
-                        if !why.is_empty() {
-                            live.problem = Some(why);
+                    rt.live(&hpc).saw(*master, false, now);
+                    if let Check::Failed(raw) = other {
+                        if !raw.is_empty() {
+                            set_problem(rt, &hpc, &raw);
                         }
                     }
                     if f.chain {
-                        match live.next_master(Some(*master)) {
-                            Some(next) => {
-                                rt.enqueue(Step::Check {
-                                    hpc: hpc.clone(),
-                                    master: next,
-                                });
-                            }
-                            None => live.want_read = false,
+                        let next = rt.live(&hpc).next_master(Some(*master));
+                        if let Some(next) = next {
+                            rt.enqueue(Step::Check {
+                                hpc: hpc.clone(),
+                                master: next,
+                                then_read: *then_read,
+                            });
                         }
                     }
                 }
             }
         }
         Step::Connect { .. } => {
-            let name = c.host_of(&hpc).map(|(_, n)| n).unwrap_or_default();
-            let live = rt.live(&hpc);
+            let name = c.name_of(&hpc);
             if o.cancelled {
-                live.connect = None;
+                rt.live(&hpc).connect = None;
             } else {
                 match ssh::classify_connect(o.exit, o.timed_out, &o.stderr, &name) {
                     Connect::Connected => {
+                        let live = rt.live(&hpc);
                         live.connect = None;
                         live.problem = None;
+                        live.detail = None;
                         live.saw(Master::Own, true, now);
                         rt.ui.message = Some(format!("Connected to {name}."));
-                        if shown(rt, now) && rt.live(&hpc).read_due(now) {
+                        // The person just clicked Connect: reading follows.
+                        if rt.live(&hpc).resolved.is_none() {
                             rt.enqueue(Step::Resolve { hpc: hpc.clone() });
-                            rt.enqueue(Step::Read { hpc: hpc.clone() });
                         }
+                        rt.enqueue(Step::Read { hpc: hpc.clone() });
                     }
-                    Connect::SignIn(why) => live.connect = Some(Connecting::SignIn(why)),
-                    Connect::Failed(why) => live.connect = Some(Connecting::Failed(why)),
+                    Connect::SignIn(why) => rt.live(&hpc).connect = Some(Connecting::SignIn(why)),
+                    Connect::Failed(why) => {
+                        let detail = ssh::plain_error(&o.stderr).1;
+                        let live = rt.live(&hpc);
+                        live.connect = Some(Connecting::Failed(why));
+                        live.detail = detail;
+                    }
                 }
             }
         }
         Step::Disconnect { .. } => {
-            let live = rt.live(&hpc);
             if ok || ssh::classify_check(o.exit, &o.stderr) == Check::Gone {
-                live.saw(Master::Own, false, now);
+                rt.live(&hpc).saw(Master::Own, false, now);
+                clear_problem(rt, &hpc);
                 rt.ui.message = Some("Disconnected.".into());
             } else {
-                live.problem = Some(last_words(&o.stderr));
+                set_problem(rt, &hpc, &o.stderr);
             }
         }
-        Step::Read { .. } => {
-            let (parts, ended) = ssh::sections(&o.stdout, &f.marker);
-            if !ended {
-                let live = rt.live(&hpc);
-                if master_gone(&o.stderr) {
-                    if let Some(m) = live.master() {
-                        live.saw(m, false, now);
-                    }
-                    live.problem = None;
-                } else {
-                    live.problem = Some(format!("Reading it failed: {}", last_words(&o.stderr)));
-                }
-                return;
-            }
-            rt.live(&hpc).problem = None;
-            let mut a = about(cx, &hpc);
-            let mut j = jobs(cx, &hpc);
-            let mut kind = None;
-            for s in &parts {
-                match s.name.as_str() {
-                    "about" if s.arg == "yes" => a.read(&s.body, now),
-                    "about" => a.read("", now),
-                    "noslurm" => kind = Some(Kind::Server),
-                    "squeue" => {
-                        kind = Some(Kind::Slurm);
-                        let (queue, errors) = slurm::parse_squeue(&s.body);
-                        j.problem = errors.first().cloned();
-                        if queue.is_empty() && j.problem.is_some() {
-                        } else {
-                            j.queue = queue;
-                        }
-                        j.queue_ms = Some(now);
-                    }
-                    "sacct" => {
-                        let sa = slurm::parse_sacct(&s.body);
-                        j.accounting_off = sa.accounting_off;
-                        j.finished = sa.jobs;
-                        j.finished_ms = Some(now);
-                        if j.problem.is_none() && !sa.accounting_off {
-                            j.problem = sa.errors.first().cloned();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let write = a.waiting();
-            save_about(cx, &hpc, &a);
-            if kind == Some(Kind::Slurm) {
-                save_jobs(cx, &hpc, &j);
-            }
-            if let (Some(k), Some(h)) = (kind, c.project.get_mut(&hpc)) {
-                if h.kind != k {
-                    h.kind = k;
-                    save_project(cx, &c.project);
-                }
-            }
-            if write {
-                rt.enqueue(Step::Write { hpc: hpc.clone() });
-            }
-        }
+        Step::Read { .. } => digest_read(c, rt, f, &o, &hpc),
         Step::Write { .. } => {
             let (parts, _) = ssh::sections(&o.stdout, &f.marker);
-            let old = parts
-                .iter()
-                .find(|s| s.name == "old")
-                .map(|s| s.body.clone());
-            let written = parts.iter().any(|s| s.name == "written");
             let mut a = about(cx, &hpc);
-            let again = if written {
-                a.written(Some(old.as_deref().unwrap_or("")), now)
+            let again = if let Some(ch) = parts
+                .iter()
+                .find(|s| s.name == "changed" && util::valid_sum(&s.arg))
+            {
+                // It had changed there: nothing was written; merge onto
+                // what is there now and try again.
+                a.changed(&ch.body, &ch.arg, now)
+            } else if parts.iter().any(|s| s.name == "written") {
+                a.written(now)
             } else {
-                a.written(None, now);
-                if master_gone(&o.stderr) {
-                    let live = rt.live(&hpc);
-                    if let Some(m) = live.master() {
-                        live.saw(m, false, now);
-                    }
+                a.failed();
+                if hpc != OWN_ID && master_gone(&o.stderr) {
+                    lost_master(rt, &hpc, now);
                 } else {
-                    a.problem = Some(format!(
-                        "The note could not be saved there: {}",
-                        last_words(&o.stderr)
-                    ));
+                    let (head, detail) = ssh::plain_error(&o.stderr);
+                    a.problem = Some(match detail {
+                        Some(d) => format!("The note could not be saved there ({head} {d})"),
+                        None => format!("The note could not be saved there: {head}"),
+                    });
                 }
                 false
             };
@@ -766,42 +638,174 @@ fn digest(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: Outcome) {
                 j.queue.retain(|q| &q.id != job);
                 save_jobs(cx, &hpc, &j);
                 rt.ui.message = Some(format!("Asked Slurm to cancel job {job}."));
+            } else if hpc != OWN_ID && master_gone(&o.stderr) {
+                lost_master(rt, &hpc, now);
+                rt.ui.message = Some(format!(
+                    "Job {job} was not cancelled: the connection is closed."
+                ));
             } else {
                 rt.ui.message = Some(format!(
-                    "Slurm did not cancel job {job}: {}",
-                    last_words(&o.stderr)
+                    "Slurm did not cancel job {job}. {}",
+                    slurm::plain_problem(o.stderr.lines().last().unwrap_or("")).0
                 ));
             }
         }
         Step::Log { job, .. } => {
             let fields = slurm::scontrol_fields(&o.stdout);
-            let path = slurm::stdout_path(&fields).or_else(|| {
-                // Slurm forgets a job minutes after it ends; its default
-                // log name in its folder is the best guess left.
-                let j = jobs(cx, &hpc);
-                let dir = j
-                    .finished
-                    .iter()
-                    .find(|f| &f.id == job)
-                    .map(|f| f.workdir.clone())
-                    .or_else(|| {
-                        j.queue
-                            .iter()
-                            .find(|q| &q.id == job)
-                            .map(|q| q.workdir.clone())
-                    })
-                    .filter(|d| d.starts_with('/'))?;
-                Some(format!("{}/slurm-{job}.out", dir.trim_end_matches('/')))
-            });
-            rt.live(&hpc)
-                .logs
-                .insert(job.clone(), path.unwrap_or_default());
+            let found = match slurm::stdout_path(&fields) {
+                Some(path) => Found {
+                    path,
+                    guess: false,
+                    at: now,
+                },
+                None => {
+                    // Slurm forgets a job minutes after it ends; its default
+                    // log name in its folder is the best guess left, and is
+                    // shown as a guess (an array's tasks each have their own).
+                    let j = jobs(cx, &hpc);
+                    let known = j
+                        .finished
+                        .iter()
+                        .find(|f| &f.id == job)
+                        .map(|f| (f.workdir.clone(), f.array.is_some()))
+                        .or_else(|| {
+                            j.queue
+                                .iter()
+                                .find(|q| &q.id == job)
+                                .map(|q| (q.workdir.clone(), q.array.is_some()))
+                        })
+                        .filter(|(d, _)| d.starts_with('/'));
+                    match known {
+                        Some((dir, array)) => Found {
+                            path: log_guess(&dir, job, array),
+                            guess: true,
+                            at: now,
+                        },
+                        None => Found {
+                            path: String::new(),
+                            guess: false,
+                            at: now,
+                        },
+                    }
+                }
+            };
+            rt.found_log(&hpc, job, found);
         }
     }
 }
 
-fn shown(rt: &Runtime, now: u64) -> bool {
-    now.saturating_sub(rt.shown_ms) < SHOWN_MS
+/// Slurm's default log name for a job in `dir`: `slurm-<id>.out`, and for
+/// an array `slurm-<id>_<task>.out` (one per task).
+pub fn log_guess(dir: &str, job: &str, array: bool) -> String {
+    let dir = dir.trim_end_matches('/');
+    if array && !job.contains('_') {
+        format!("{dir}/slurm-{job}_*.out")
+    } else {
+        format!("{dir}/slurm-{job}.out")
+    }
+}
+
+fn digest_read(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: &Outcome, hpc: &str) {
+    let cx = c.cx;
+    let now = c.now;
+    let name = c.name_of(hpc);
+    let (parts, ended) = ssh::sections(&o.stdout, &f.marker);
+    if !ended {
+        if hpc != OWN_ID && master_gone(&o.stderr) {
+            lost_master(rt, hpc, now);
+        } else {
+            set_problem(rt, hpc, &o.stderr);
+        }
+        return;
+    }
+    clear_problem(rt, hpc);
+    let mut a = about(cx, hpc);
+    let mut j = jobs(cx, hpc);
+    j.problem = None;
+    j.detail = None;
+    let mut saw_squeue = false;
+    let mut no_squeue = false;
+    for s in &parts {
+        match s.name.as_str() {
+            "begin" => {
+                if let Some(off) = util::parse_offset(&s.arg) {
+                    a.offset_min = Some(off);
+                }
+            }
+            "about" if util::valid_sum(&s.arg) => {
+                let body = if s.arg == "none" { "" } else { s.body.as_str() };
+                a.read(body, &s.arg, now);
+            }
+            "noslurm" => no_squeue = true,
+            "squeue" => {
+                saw_squeue = true;
+                let (queue, errors) = slurm::parse_squeue(&s.body);
+                if let Some(e) = errors.first() {
+                    let (head, detail) = slurm::plain_problem(e);
+                    j.problem = Some(head);
+                    j.detail = detail;
+                }
+                // A controller that did not answer keeps the last queue.
+                if !(queue.is_empty() && !errors.is_empty()) {
+                    j.queue = queue;
+                    j.queue_ms = Some(now);
+                }
+            }
+            "sacct" => {
+                let sa = slurm::parse_sacct(&s.body);
+                j.accounting_off = sa.accounting_off;
+                if !(sa.jobs.is_empty() && !sa.errors.is_empty()) {
+                    j.finished = sa.jobs;
+                    j.finished_ms = Some(now);
+                }
+                if j.problem.is_none() && !sa.accounting_off {
+                    if let Some(e) = sa.errors.first() {
+                        let (head, detail) = slurm::plain_problem(e);
+                        j.problem = Some(head);
+                        j.detail = detail;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let write = a.writable();
+    save_about(cx, hpc, &a);
+    // The kind: Slurm once squeue answered; a server only when it was never
+    // seen as Slurm (one read without squeue on the PATH never downgrades a
+    // cluster).
+    let known = if hpc == OWN_ID {
+        Kind::Slurm
+    } else {
+        c.project.find(hpc).map(|h| h.kind).unwrap_or_default()
+    };
+    if no_squeue && known == Kind::Slurm {
+        j.problem = Some(format!(
+            "squeue was not found on {name} this time (not on the PATH a plain shell gets); this is the last answer."
+        ));
+        j.detail = None;
+    }
+    if saw_squeue || (no_squeue && known == Kind::Slurm) {
+        save_jobs(cx, hpc, &j);
+    }
+    let kind = if saw_squeue {
+        Some(Kind::Slurm)
+    } else if no_squeue && known == Kind::Unknown {
+        Some(Kind::Server)
+    } else {
+        None
+    };
+    if hpc != OWN_ID {
+        if let (Some(k), Some(h)) = (kind, c.project.get_mut(hpc)) {
+            if h.kind != k {
+                h.kind = k;
+                save_project(cx, &c.project);
+            }
+        }
+    }
+    if write {
+        rt.enqueue(Step::Write { hpc: hpc.into() });
+    }
 }
 
 /// Start chain steps while none is on its way; give up on jobs whose end
@@ -809,8 +813,14 @@ fn shown(rt: &Runtime, now: u64) -> bool {
 fn pump(c: &mut Ctx, rt: &mut Runtime) {
     for job in rt.stale(c.now) {
         if let Some(f) = rt.finished(&job, c.now) {
-            if let Step::Connect { hpc } = &f.step {
-                rt.live(hpc).connect = None;
+            match &f.step {
+                Step::Connect { hpc } => rt.live(hpc).connect = None,
+                Step::Write { hpc } => {
+                    let mut a = about(c.cx, hpc);
+                    a.failed();
+                    save_about(c.cx, hpc, &a);
+                }
+                _ => {}
             }
         }
     }
@@ -835,25 +845,27 @@ fn pump(c: &mut Ctx, rt: &mut Runtime) {
 
 /// A step that could not start: what that means.
 fn not_started(c: &mut Ctx, rt: &mut Runtime, step: &Step, why: &str) {
-    if why == "nothing to write" {
+    if why == NOTHING || why == NOT_DUE {
         return;
     }
     match step {
         Step::OwnVersion => {
-            // No squeue here: this machine is not a Slurm cluster.
-            c.own = Own {
-                done: true,
-                ..Own::default()
-            };
-            save_own(c.cx, &c.own);
+            // Only a missing squeue means "no Slurm here"; anything else
+            // (too many jobs waiting, say) is asked again later.
+            if no_slurm(None, why) {
+                c.own = Own {
+                    done: true,
+                    ..Own::default()
+                };
+                save_own(c.cx, &c.own);
+            }
         }
-        Step::OwnConfig | Step::OwnUser => {}
-        Step::OwnHome => {
-            c.own.done = true;
+        Step::OwnConfig => {
+            c.own.config_tried = true;
             save_own(c.cx, &c.own);
         }
         Step::Connect { hpc } if why == PROXIED => {
-            let name = c.host_of(hpc).map(|(_, n)| n).unwrap_or_default();
+            let name = c.name_of(hpc);
             // A master opened in a job dies with the job when its proxy is
             // a child of it (measured): only a terminal can open this one.
             rt.live(hpc).connect = Some(Connecting::SignIn(format!(
@@ -863,15 +875,18 @@ fn not_started(c: &mut Ctx, rt: &mut Runtime, step: &Step, why: &str) {
         Step::Connect { hpc } => {
             rt.live(hpc).connect = Some(Connecting::Failed(format!("Could not start ssh: {why}")))
         }
-        Step::Check { hpc, master } => {
+        Step::Check { hpc, master, .. } => {
             let live = rt.live(hpc);
             live.saw(*master, false, c.now);
             live.problem = Some(format!("Could not run ssh: {why}"));
         }
-        Step::OwnQueue | Step::OwnFinished => {
+        Step::Read { hpc } if hpc == OWN_ID => {
             let mut j = jobs(c.cx, OWN_ID);
-            j.problem = Some(format!("Could not run Slurm here: {why}"));
+            j.problem = Some(format!("Could not read Slurm here: {why}"));
             save_jobs(c.cx, OWN_ID, &j);
+        }
+        Step::Read { hpc } | Step::Write { hpc } => {
+            rt.live(hpc).problem = Some(why.to_string());
         }
         _ => rt.ui.message = Some(why.to_string()),
     }
@@ -911,14 +926,16 @@ fn rows(c: &Ctx, rt: &mut Runtime) -> Vec<Row> {
             host: None,
             kind: Kind::Slurm,
             master: None,
-            checked: true,
+            unreadable: false,
+            checked_ms: Some(c.now),
             connecting: None,
             about: about(c.cx, OWN_ID),
             project: project_note(c.cx, OWN_ID),
             jobs: jobs(c.cx, OWN_ID),
-            logs: live.logs.clone(),
+            logs: rt.logs_of(OWN_ID),
             terminal: String::new(),
             problem: live.problem.clone(),
+            detail: live.detail.clone(),
         });
     }
     for h in &c.project.hpcs {
@@ -929,7 +946,8 @@ fn rows(c: &Ctx, rt: &mut Runtime) -> Vec<Row> {
             host: Some(h.host.clone()),
             kind: h.kind,
             master: live.master(),
-            checked: live.checked_ms.is_some(),
+            unreadable: live.master().is_some() && live.read_socket().is_none(),
+            checked_ms: live.checked_ms,
             connecting: live.connect.clone(),
             about: about(c.cx, &h.id),
             project: project_note(c.cx, &h.id),
@@ -938,9 +956,10 @@ fn rows(c: &Ctx, rt: &mut Runtime) -> Vec<Row> {
             } else {
                 Jobs::default()
             },
-            logs: live.logs.clone(),
+            logs: rt.logs_of(&h.id),
             terminal: ssh::terminal_command(&h.host),
             problem: live.problem.clone(),
+            detail: live.detail.clone(),
         });
     }
     out
@@ -953,17 +972,23 @@ fn screen_of(c: &Ctx, rt: &mut Runtime, now: u64) -> Screen {
         requests: c.project.requests.clone(),
         ui: rt.ui.clone(),
         now,
-        today: date(c.now),
         workspace: platform::roots(c.cx).workspace,
         busy: rt.busy(),
     }
 }
 
-/// Tell windows to draw the view again, only when what it shows changed
-/// (ages aside).
-fn refresh_view(c: &Ctx, rt: &mut Runtime) {
+fn stamp_of(c: &Ctx, rt: &mut Runtime) -> String {
     let s = screen_of(c, rt, 0);
-    let stamp = util::fingerprint(&view::screen(&s).to_string());
+    util::fingerprint(&view::screen(&s).to_string())
+}
+
+/// Tell windows to draw the view again, only when what it shows changed,
+/// and never while a person edits a note (a redraw resets the field).
+fn refresh_view(c: &Ctx, rt: &mut Runtime) {
+    if rt.ui.editing_now(c.now) {
+        return;
+    }
+    let stamp = stamp_of(c, rt);
     if stamp != rt.stamp {
         rt.stamp = stamp;
         platform::invalidate(c.cx, VIEW);
@@ -979,8 +1004,8 @@ fn ctx(cx: &Context) -> Ctx<'_> {
     }
 }
 
-/// The local steps that bring the connection states up to date (no other
-/// host is contacted: `ssh -G` and `ssh -O check` read only this machine).
+/// Checks a hook may start: local only (`ssh -G`, `ssh -O check` read this
+/// machine), and none of them leads to a read.
 fn local_checks(c: &Ctx, rt: &mut Runtime) {
     if !c.own.done {
         rt.enqueue(Step::OwnVersion);
@@ -997,6 +1022,7 @@ fn local_checks(c: &Ctx, rt: &mut Runtime) {
                 rt.enqueue(Step::Check {
                     hpc: h.id.clone(),
                     master: m,
+                    then_read: false,
                 });
             }
         }
@@ -1020,8 +1046,7 @@ fn render_view(c: &mut Ctx, rt: &mut Runtime) -> Value {
     pump(c, rt);
     let s = screen_of(c, rt, c.now);
     let tree = view::screen(&s);
-    let stamp_screen = screen_of(c, rt, 0);
-    rt.stamp = util::fingerprint(&view::screen(&stamp_screen).to_string());
+    rt.stamp = stamp_of(c, rt);
     tree
 }
 
@@ -1037,24 +1062,13 @@ fn form_text(p: &Value, key: &str) -> String {
         .to_string()
 }
 
-/// After a shared-note change: write it now where it can be written.
-fn write_about_soon(c: &Ctx, rt: &mut Runtime, hpc: &str) {
-    if hpc == OWN_ID {
-        rt.enqueue(Step::OwnAbout);
-    } else if rt.live(hpc).master().is_some() {
-        rt.enqueue(Step::Write {
-            hpc: hpc.to_string(),
-        });
-    }
-    let _ = c;
-}
-
 /// Whether the host goes through another host decides how it connects,
 /// so a fresh resolve comes first.
 fn connect_soon(rt: &mut Runtime, hpc: &str) {
     let live = rt.live(hpc);
     live.connect = None;
-    if live.resolved.is_none() {
+    let resolve = live.resolved.is_none();
+    if resolve {
         rt.enqueue(Step::Resolve {
             hpc: hpc.to_string(),
         });
@@ -1079,10 +1093,11 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
             .project
             .add(&form_text(p, "host"), &form_text(p, "name"), c.now)
         {
-            Ok(_) => {
+            Ok(id) => {
                 save_project(c.cx, &c.project);
                 rt.ui.adding = false;
                 rt.ui.add_error = None;
+                rt.ui.open = Some(id);
                 local_checks(c, rt);
             }
             Err(e) => rt.ui.add_error = Some(e),
@@ -1095,8 +1110,31 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
                 save_project(c.cx, &c.project);
                 rt.hpcs.remove(&hpc);
                 rt.pending.retain(|s| s.hpc() != hpc);
+                let prefix = format!("{hpc}/");
+                rt.logs.retain(|k, _| !k.starts_with(&prefix));
             }
         }
+        "open" => {
+            rt.ui.open = Some(hpc);
+            rt.ui.more = 0;
+            rt.ui.editing = None;
+        }
+        "more" => {
+            if rt.ui.open.as_deref() != Some(hpc.as_str()) {
+                rt.ui.open = Some(hpc);
+                rt.ui.more = 0;
+            }
+            rt.ui.more = (rt.ui.more + 1).min(3);
+        }
+        "edit" => {
+            let note = match payload_str(p, "note") {
+                "project" => "project",
+                _ => "about",
+            };
+            rt.ui.open = Some(hpc.clone());
+            rt.ui.editing = Some((hpc, note.to_string(), c.now));
+        }
+        "edit-cancel" => rt.ui.editing = None,
         "connect" => connect_soon(rt, &hpc),
         "connect-stop" => {
             let jobs: Vec<String> = rt
@@ -1117,10 +1155,15 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
             live.checked_ms = None;
             live.resolved = None;
             live.connect = None;
-            live.want_read = true;
+            live.problem = None;
+            live.detail = None;
             rt.enqueue(Step::Resolve { hpc: hpc.clone() });
             let first = rt.live(&hpc).next_master(None).unwrap_or(Master::User);
-            rt.enqueue(Step::Check { hpc, master: first });
+            rt.enqueue(Step::Check {
+                hpc,
+                master: first,
+                then_read: true,
+            });
         }
         "disconnect" => {
             rt.enqueue(Step::Disconnect { hpc });
@@ -1133,12 +1176,14 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
             }
         }
         "save-about" => {
+            rt.ui.editing = None;
             let mut a = about(c.cx, &hpc);
             a.replace(&form_text(p, "text"))?;
             save_about(c.cx, &hpc, &a);
-            write_about_soon(c, rt, &hpc);
+            write_about_soon(rt, &a, &hpc);
         }
         "save-project" => {
+            rt.ui.editing = None;
             let t = notes::project_replace(&form_text(p, "text"))?;
             platform::output_write(c.cx, &note_file(&hpc), t.as_bytes())?;
         }
@@ -1167,7 +1212,10 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
             if action == "accept" {
                 match r.ask {
                     Ask::Add { host, name } => match c.project.add(&host, &name, c.now) {
-                        Ok(_) => local_checks(c, rt),
+                        Ok(id) => {
+                            rt.ui.open = Some(id);
+                            local_checks(c, rt);
+                        }
                         Err(e) => rt.ui.message = Some(e),
                     },
                     Ask::Connect { hpc } => {
@@ -1226,7 +1274,7 @@ fn list_answer(c: &Ctx, rt: &mut Runtime) -> ToolResult {
     let with: Vec<(Row, Option<String>)> = rows
         .into_iter()
         .map(|r| {
-            let path = rt.live(&r.id).socket().map(|(_, p, _)| p);
+            let path = rt.live(&r.id).read_socket().map(|(_, p)| p);
             (r, path)
         })
         .collect();
@@ -1242,7 +1290,7 @@ fn jobs_answer(c: &Ctx, rt: &mut Runtime, args: &Value, note: &str) -> ToolResul
     if !row.own() && row.kind == Kind::Server {
         return ToolResult::text(format!("{} has no Slurm (it is a server).", row.name));
     }
-    let today = date(c.now);
+    let today = row.today(c.now);
     match args.get("job").and_then(Value::as_str) {
         Some(id) => ToolResult::text(agent::job_text(row, id.trim(), c.now, &today)),
         None => {
@@ -1279,25 +1327,25 @@ fn remember_wait(rt: &mut Runtime, job: &str, args: &Value) {
 fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
     match name {
         "hpc_list" => {
-            // Bring stale connection states up to date first: local checks.
+            // Bring stale connection states up to date first: local checks
+            // that lead to no read.
             let mut steps = Vec::new();
             for h in &c.project.hpcs {
                 let live = rt.live(&h.id);
                 if !live.check_due(c.now) || matches!(live.connect, Some(Connecting::Running)) {
                     continue;
                 }
+                let check = |m| Step::Check {
+                    hpc: h.id.clone(),
+                    master: m,
+                    then_read: false,
+                };
                 match live.master() {
-                    Some(m) => steps.push(Step::Check {
-                        hpc: h.id.clone(),
-                        master: m,
-                    }),
+                    Some(m) => steps.push(check(m)),
                     None => {
                         let mut m = live.next_master(None);
                         while let Some(x) = m {
-                            steps.push(Step::Check {
-                                hpc: h.id.clone(),
-                                master: x,
-                            });
+                            steps.push(check(x));
                             m = live.next_master(Some(x));
                         }
                     }
@@ -1333,8 +1381,9 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
                 Ok(s) => s,
                 Err(e) => return ToolResult::error(e),
             };
+            let today = row.today(c.now);
             let Some(line) = notes::dated_line(
-                &date(c.now),
+                &today,
                 args.get("text").and_then(Value::as_str).unwrap_or(""),
             ) else {
                 return ToolResult::error("text is empty.");
@@ -1345,19 +1394,27 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
                     return ToolResult::error(e);
                 }
                 save_about(c.cx, &row.id, &a);
-                write_about_soon(c, rt, &row.id);
-                let when = if row.readable() {
+                write_about_soon(rt, &a, &row.id);
+                let when = if a.locked.is_some() {
                     format!(
-                        "it is being written to {}'s ~/.chimaera/hpc-about.md",
+                        "It is kept here only: the note on {} is not rewritten from here (the user is told why).",
+                        row.name
+                    )
+                } else if row.readable() {
+                    format!(
+                        "It is being written to {}'s ~/.chimaera/hpc-about.md.",
                         row.name
                     )
                 } else {
                     format!(
-                        "it is kept here and written to {} the next time it is connected",
+                        "It is kept here and written to {} the next time it is connected.",
                         row.name
                     )
                 };
-                ToolResult::text(format!("Added to the note about {} (shared by every project that uses it): {line}\n{}.", row.name, capital(&when)))
+                ToolResult::text(format!(
+                    "Added to the note about {} (shared by every project that uses it): {line}\n{when}",
+                    row.name
+                ))
             } else {
                 let text = project_note(c.cx, &row.id);
                 match notes::project_append(&text, &line) {
@@ -1389,41 +1446,36 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
             };
             let live = rt.live(&row.id).clone();
             let mut note = String::new();
-            if row.own() && live.read_due(c.now) {
-                let mut steps = vec![Step::OwnQueue];
-                if !row.jobs.accounting_off || row.jobs.finished_ms.is_none() {
-                    steps.push(Step::OwnFinished);
+            let read = Step::Read {
+                hpc: row.id.clone(),
+            };
+            if row.own() {
+                if live.read_due(c.now) {
+                    if let Some(job) = start_direct(c, rt, vec![read]) {
+                        remember_wait(rt, &job, args);
+                        return ToolResult::wait(
+                            job,
+                            "Slurm is slow to answer; call slurm_jobs again in a moment.",
+                        );
+                    }
+                    note = "Slurm is busy being read; this is the last answer.".into();
                 }
-                if let Some(job) = start_direct(c, rt, steps) {
-                    remember_wait(rt, &job, args);
-                    return ToolResult::wait(
-                        job,
-                        "Slurm is slow to answer; call slurm_jobs again in a moment.",
-                    );
-                }
-                note = "Slurm is busy being read; this is the last answer.".into();
-            } else if !row.own() && row.kind != Kind::Server {
+            } else if row.kind != Kind::Server {
                 if live.master().is_none() {
                     note = format!(
                         "{} is not connected. Ask the user to connect it with hpc_connect.",
                         row.name
                     );
+                } else if live.read_socket().is_none() {
+                    note = unusable(&row.name);
                 } else if live.read_due(c.now) {
                     if live.resolved.is_none() {
                         rt.enqueue(Step::Resolve {
                             hpc: row.id.clone(),
                         });
-                        rt.enqueue(Step::Read {
-                            hpc: row.id.clone(),
-                        });
+                        rt.enqueue(read);
                         note = "Reading it now; call slurm_jobs again in a few seconds.".into();
-                    } else if let Some(job) = start_direct(
-                        c,
-                        rt,
-                        vec![Step::Read {
-                            hpc: row.id.clone(),
-                        }],
-                    ) {
+                    } else if let Some(job) = start_direct(c, rt, vec![read]) {
                         remember_wait(rt, &job, args);
                         return ToolResult::wait(
                             job,
@@ -1459,6 +1511,10 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            // Refuse now what accepting would refuse (a name already used).
+            if let Err(e) = c.project.clone().add(&host, &name, c.now) {
+                return ToolResult::error(e);
+            }
             let why = args.get("why").and_then(Value::as_str).unwrap_or("");
             if let Err(e) = c.project.request(
                 Ask::Add {
@@ -1487,9 +1543,17 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
                 ));
             }
             let live = rt.live(&row.id).clone();
-            if let Some((m, path, _)) = live.socket() {
+            if let Some((m, path)) = live.read_socket() {
                 let cmd = ssh::agent_command(m, &path, row.host.as_deref().unwrap_or(""));
-                return ToolResult::text(format!("{} is connected. Use: {cmd}", row.name));
+                let mut text = format!("{} is connected. Use: {cmd}", row.name);
+                if m == Master::Own {
+                    text.push('\n');
+                    text.push_str(agent::OWN_MASTER_NOTE.trim_end());
+                }
+                return ToolResult::text(text);
+            }
+            if live.socket().is_some() {
+                return ToolResult::text(unusable(&row.name));
             }
             match &live.connect {
                 Some(Connecting::Running) => {
@@ -1500,7 +1564,7 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
                 }
                 Some(Connecting::SignIn(why)) => {
                     return ToolResult::text(format!(
-                        "The user agreed, but {why} The user must type the password or code themselves: suggest they run this in a terminal they can see, then press Check again in the HPC view:\n{}\nNever type a password or code for them.",
+                        "The user agreed, but {why} They type any password or code themselves: suggest they run this in a terminal they can see, then press Check again in the HPC view:\n{}\nNever type a password or code for them.",
                         row.terminal
                     ));
                 }
@@ -1522,13 +1586,6 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
         }
         other => ToolResult::error(format!("unknown tool {other}")),
     }
-}
-
-fn capital(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-        .unwrap_or_default()
 }
 
 /// Open the view beside the asking session; words for the answer.
@@ -1565,11 +1622,15 @@ impl Plugin for HpcPlugin {
         let mut c = ctx(&cx);
         let mut rt = runtime(&cx);
         settle(&mut c, &mut rt);
-        let args = rt.waits.remove(job).unwrap_or(Value::Null);
-        let answer = match name {
-            "hpc_list" => list_answer(&c, &mut rt),
-            "slurm_jobs" => jobs_answer(&c, &mut rt, &args, ""),
-            other => ToolResult::error(format!("{other} has no answer to resume")),
+        let answer = match (name, rt.waits.remove(job)) {
+            ("hpc_list", _) => list_answer(&c, &mut rt),
+            ("slurm_jobs", Some(args)) => jobs_answer(&c, &mut rt, &args, ""),
+            // The call's arguments were not kept (the state was full):
+            // answering for another HPC would mislead.
+            ("slurm_jobs", None) => ToolResult::text(
+                "The answer is ready, but which HPC was asked was not kept: call slurm_jobs again.",
+            ),
+            (other, _) => ToolResult::error(format!("{other} has no answer to resume")),
         };
         pump(&mut c, &mut rt);
         refresh_view(&c, &mut rt);
@@ -1611,6 +1672,8 @@ impl Plugin for HpcPlugin {
     fn on_event(cx: Context, event: Event) -> Option<String> {
         let mut c = ctx(&cx);
         let mut rt = runtime(&cx);
+        // A flight whose end was missed would hold the chain.
+        settle(&mut c, &mut rt);
         let mut line = None;
         match event {
             Event::SwitchedOn => {
@@ -1619,10 +1682,10 @@ impl Plugin for HpcPlugin {
                 }
             }
             Event::Hook(h) if h.name == "SessionStart" => {
-                // Local only: no other host is contacted from a hook.
+                // Local only, and nothing it starts leads to a read.
                 local_checks(&c, &mut rt);
                 let rows = rows(&c, &mut rt);
-                line = agent::hook_line(&rows);
+                line = agent::hook_line(&rows, c.now);
             }
             Event::JobFinished(end) => {
                 if let Some(f) = rt.finished(&end.id, c.now) {
@@ -1637,5 +1700,17 @@ impl Plugin for HpcPlugin {
         refresh_view(&c, &mut rt);
         save_runtime(&cx, &mut rt);
         line
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_guesses_name_an_arrays_tasks() {
+        assert_eq!(log_guess("/w/p/", "77", false), "/w/p/slurm-77.out");
+        assert_eq!(log_guess("/w/p", "77", true), "/w/p/slurm-77_*.out");
+        assert_eq!(log_guess("/w/p", "77_3", true), "/w/p/slurm-77_3.out");
     }
 }

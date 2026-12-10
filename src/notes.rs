@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::{clip, norm};
+use crate::util::{cksum, cksum_size, clip, norm};
 
 /// The most a note may hold, from a person or an agent.
 pub const NOTE_MAX: usize = 32 << 10;
@@ -44,13 +44,25 @@ pub struct About {
     pub text: String,
     /// When it was read or written (ms); none: never.
     pub read_ms: Option<u64>,
+    /// The file's POSIX `cksum` (`CRC:SIZE`) as last read or written, or
+    /// `none` (no file there); None: never read. A write replaces the file
+    /// only while it still has this sum.
+    #[serde(default)]
+    pub sum: Option<String>,
+    /// Why the note there is not rewritten (too long, or not UTF-8 text):
+    /// this project's changes are kept here and shown, never written.
+    #[serde(default)]
+    pub locked: Option<String>,
+    /// The HPC's clock, minutes east of UTC (from its `date +%z`).
+    #[serde(default)]
+    pub offset_min: Option<i32>,
     /// Changes not yet written to the HPC, oldest first.
     #[serde(default)]
     pub ops: Vec<Op>,
     #[serde(default)]
     pub next_id: u64,
     /// A write on its way: the text sent, the last op it carries, and the
-    /// text the HPC was expected to hold.
+    /// sum the file has once it lands.
     #[serde(default)]
     pub sending: Option<Sending>,
     /// Writes that found the note changed under them, in a row.
@@ -65,7 +77,16 @@ pub struct About {
 pub struct Sending {
     pub text: String,
     pub upto: u64,
-    pub expect: String,
+    pub sum: String,
+}
+
+/// The bytes a note is written as: its text and one final newline.
+pub fn wire(text: &str) -> String {
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("{text}\n")
+    }
 }
 
 /// One dated line from an agent: `- 2026-12-09: …` (whitespace folded,
@@ -163,10 +184,21 @@ impl About {
         !self.ops.is_empty()
     }
 
-    /// The text to write now, given what the HPC holds (`current`), and
-    /// the record of it. Err: the merged note would be over its cap.
-    pub fn prepare(&mut self, current: &str) -> Result<String, String> {
-        let text = merge(current, &self.ops);
+    /// Whether a write may go out now: changes wait, the note was read (so
+    /// its sum is known) and it may be rewritten.
+    pub fn writable(&self) -> bool {
+        self.waiting() && self.sum.is_some() && self.locked.is_none() && self.sending.is_none()
+    }
+
+    /// The text to write now (the waiting changes on the copy last read)
+    /// and the sum the file must still have. Err: it can't be written.
+    pub fn prepare(&mut self) -> Result<(String, String), String> {
+        let expect = match (&self.sum, &self.locked) {
+            (_, Some(why)) => return Err(why.clone()),
+            (None, _) => return Err("not read yet".into()),
+            (Some(sum), None) => sum.clone(),
+        };
+        let text = merge(&self.text, &self.ops);
         if text.len() > MERGED_MAX {
             let why = format!(
                 "With this project's changes the note would be over {} KiB; shorten it.",
@@ -178,49 +210,65 @@ impl About {
         self.sending = Some(Sending {
             text: text.clone(),
             upto: self.ops.last().map_or(0, |o| o.id),
-            expect: norm(current),
+            sum: cksum(wire(&text).as_bytes()),
         });
-        Ok(text)
+        Ok((text, expect))
     }
 
-    /// A write ended: `old` is what the HPC held just before it (None: the
-    /// write did not happen). True when another write is needed (the note
-    /// had changed there, so ours replaced someone's: merge and write again).
-    pub fn written(&mut self, old: Option<&str>, now: u64) -> bool {
+    /// The write landed. True when more changes wait (made meanwhile).
+    pub fn written(&mut self, now: u64) -> bool {
         let Some(sent) = self.sending.take() else {
             return false;
         };
-        let Some(old) = old else {
-            return false;
-        };
-        let old = norm(old);
-        if old == sent.expect {
-            self.text = norm(&sent.text);
-            self.read_ms = Some(now);
-            self.ops.retain(|o| o.id > sent.upto);
-            self.retries = 0;
-            self.problem = None;
-            return !self.ops.is_empty();
-        }
-        // Someone changed it between our read and our write: what is there
-        // now is our text; bring theirs back and add ours to it again.
+        self.text = norm(&sent.text);
+        self.sum = Some(sent.sum);
+        self.read_ms = Some(now);
+        self.ops.retain(|o| o.id > sent.upto);
+        self.retries = 0;
+        self.problem = None;
+        !self.ops.is_empty()
+    }
+
+    /// The note had changed there, so nothing was written: `current` (with
+    /// `sum`) is what it holds now. True when it should be written again
+    /// (this project's changes merged onto it); a note that keeps changing
+    /// gives up after three tries and waits for the next read.
+    pub fn changed(&mut self, current: &str, sum: &str, now: u64) -> bool {
+        self.sending = None;
+        self.read(current, sum, now);
         self.retries += 1;
         if self.retries > 3 {
             self.problem = Some(
                 "The note keeps changing on the HPC; this project's changes wait for the next read."
                     .into(),
             );
-            self.text = norm(&sent.text);
             return false;
         }
-        self.text = old;
-        true
+        self.writable()
     }
 
-    /// The note as just read from the HPC.
-    pub fn read(&mut self, text: &str, now: u64) {
+    /// The write did not happen (the HPC could not be reached, or failed).
+    pub fn failed(&mut self) {
+        self.sending = None;
+    }
+
+    /// The note as just read from the HPC, with its sum (`none`: there is
+    /// no file). A note over [`MERGED_MAX`] or not UTF-8 is shown but never
+    /// rewritten: rewriting would cut it or change its bytes.
+    pub fn read(&mut self, text: &str, sum: &str, now: u64) {
         self.text = norm(clip(text, MERGED_MAX));
+        self.sum = Some(sum.to_string());
         self.read_ms = Some(now);
+        self.locked = if cksum_size(sum).is_some_and(|n| n > MERGED_MAX as u64) {
+            Some(format!(
+                "The note there is over {} KiB, so it is not rewritten from here; shorten it there. This project's changes are kept here.",
+                MERGED_MAX >> 10
+            ))
+        } else if text.contains('\u{FFFD}') {
+            Some("The note there is not plain UTF-8 text, so it is not rewritten from here. This project's changes are kept here.".into())
+        } else {
+            None
+        };
     }
 }
 
@@ -270,10 +318,19 @@ mod tests {
         );
     }
 
+    fn read(a: &mut About, text: &str, now: u64) {
+        let sum = if text.is_empty() {
+            "none".to_string()
+        } else {
+            cksum(text.as_bytes())
+        };
+        a.read(text, &sum, now);
+    }
+
     #[test]
     fn appends_and_edits_without_a_change_there() {
         let mut a = About::default();
-        a.read("Accounts: lab-a\n", 1);
+        read(&mut a, "Accounts: lab-a\n", 1);
         a.append(line("use -p gpu for GPUs")).unwrap();
         assert_eq!(
             a.shown(),
@@ -281,86 +338,148 @@ mod tests {
         );
         a.replace("Accounts: lab-a, lab-b\n- 2026-12-09: use -p gpu for GPUs")
             .unwrap();
-        let out = a.prepare("Accounts: lab-a").unwrap();
+        let (out, expect) = a.prepare().unwrap();
+        assert_eq!(expect, cksum(b"Accounts: lab-a\n"));
         assert_eq!(
             out,
             "Accounts: lab-a, lab-b\n- 2026-12-09: use -p gpu for GPUs"
         );
-        assert!(!a.written(Some("Accounts: lab-a\n"), 5));
+        assert!(!a.written(5));
         assert!(!a.waiting());
         assert_eq!(a.text, out);
         assert_eq!(a.read_ms, Some(5));
+        // The next write expects exactly the bytes just written.
+        assert_eq!(
+            a.sum.as_deref(),
+            Some(cksum(wire(&out).as_bytes()).as_str())
+        );
+    }
+
+    #[test]
+    fn nothing_is_written_before_a_read() {
+        let mut a = About::default();
+        a.append(line("x")).unwrap();
+        assert!(a.waiting() && !a.writable());
+        assert_eq!(a.prepare().unwrap_err(), "not read yet");
+        read(&mut a, "", 2);
+        assert!(a.writable());
+        assert_eq!(a.prepare().unwrap().1, "none");
     }
 
     #[test]
     fn a_change_on_the_hpc_is_never_lost() {
         let mut a = About::default();
-        a.read("Rules: no jobs on login nodes", 1);
+        read(&mut a, "Rules: no jobs on login nodes", 1);
         // A person here adds a line at the end while not connected...
         a.replace("Rules: no jobs on login nodes\nScratch: /scratch/u")
             .unwrap();
         a.append(line("a100 nodes need --gres=gpu:a100")).unwrap();
-        // ...and meanwhile another project changed the note there.
-        let there = "Rules: no jobs on login nodes\nData: /data/lab";
-        let out = a.prepare(there).unwrap();
+        // ...and meanwhile another project changed the note there: the
+        // write finds another sum, sends nothing, and merges onto theirs.
+        a.prepare().unwrap();
+        let there = "Rules: no jobs on login nodes\nData: /data/lab\n";
+        assert!(a.changed(there, &cksum(there.as_bytes()), 3));
+        let (out, expect) = a.prepare().unwrap();
+        assert_eq!(expect, cksum(there.as_bytes()));
         assert_eq!(
             out,
             "Rules: no jobs on login nodes\nData: /data/lab\nScratch: /scratch/u\n- 2026-12-09: a100 nodes need --gres=gpu:a100"
         );
         // A whole rewrite against a changed note keeps both texts.
         let mut b = About::default();
-        b.read("old text", 1);
+        read(&mut b, "old text", 1);
         b.replace("completely new").unwrap();
+        b.prepare().unwrap();
+        assert!(b.changed("old text, edited there", "1:22", 2));
         assert_eq!(
-            b.prepare("old text, edited there").unwrap(),
+            b.prepare().unwrap().0,
             "old text, edited there\n\ncompletely new"
         );
     }
 
     #[test]
-    fn a_write_that_raced_another_is_written_again() {
+    fn racing_writers_converge_instead_of_flipping() {
+        // Another writer changes the note twice while ours is in flight;
+        // each time we merge onto what is really there, never back to an
+        // older text, and the other side's lines survive every round.
         let mut a = About::default();
-        a.read("v1", 1);
+        read(&mut a, "v1", 1);
         a.append(line("ours")).unwrap();
-        let sent = a.prepare("v1").unwrap();
-        assert_eq!(sent, "v1\n- 2026-12-09: ours");
-        // Just before our write landed, someone wrote v2 there.
-        assert!(a.written(Some("v2"), 9));
-        assert!(a.waiting());
-        let again = a.prepare(&a.text.clone()).unwrap();
-        assert_eq!(again, "v2\n- 2026-12-09: ours");
-        assert!(!a.written(Some("v2"), 10));
-        assert_eq!(a.text, "v2\n- 2026-12-09: ours");
+        a.prepare().unwrap();
+        assert!(a.changed("v1\ntheirs-1", "11:12", 2));
+        let (t, e) = a.prepare().unwrap();
+        assert_eq!(
+            (t.as_str(), e.as_str()),
+            ("v1\ntheirs-1\n- 2026-12-09: ours", "11:12")
+        );
+        assert!(a.changed("v1\ntheirs-1\ntheirs-2", "22:22", 3));
+        let (t, e) = a.prepare().unwrap();
+        assert_eq!(e, "22:22");
+        assert_eq!(t, "v1\ntheirs-1\ntheirs-2\n- 2026-12-09: ours");
+        assert!(!a.written(4));
+        assert_eq!(a.text, t);
+        assert_eq!(a.retries, 0);
         // A change made while a write was on its way stays waiting.
         a.append(line("one")).unwrap();
-        a.prepare(&a.text.clone()).unwrap();
+        a.prepare().unwrap();
         a.append(line("two")).unwrap();
-        assert!(a.written(Some("v2\n- 2026-12-09: ours"), 11));
+        assert!(a.written(5));
         assert_eq!(a.ops.len(), 1);
+        // A note that keeps changing gives up, keeping our changes.
+        a.prepare().unwrap();
+        for i in 0..3 {
+            assert!(a.changed(&format!("x{i}"), &format!("{i}:2"), 6));
+            a.prepare().unwrap();
+        }
+        assert!(!a.changed("x9", "9:2", 7));
+        assert!(a.problem.as_deref().unwrap().contains("keeps changing"));
+        assert!(a.waiting());
     }
 
     #[test]
     fn a_failed_write_keeps_everything_waiting() {
         let mut a = About::default();
+        read(&mut a, "", 1);
         a.append(line("x")).unwrap();
-        a.prepare("").unwrap();
-        assert!(!a.written(None, 3));
+        a.prepare().unwrap();
+        assert!(!a.writable(), "one write at a time");
+        a.failed();
         assert!(a.waiting());
         assert!(a.sending.is_none());
+        assert!(a.writable());
+    }
+
+    #[test]
+    fn notes_that_cannot_be_rewritten_are_left_alone() {
+        let mut a = About::default();
+        a.read("start of a long note", &format!("1:{}", MERGED_MAX + 1), 1);
+        a.append(line("x")).unwrap();
+        assert!(!a.writable());
+        assert!(a.prepare().unwrap_err().contains("over 64 KiB"));
+        let mut b = About::default();
+        b.read("caf\u{FFFD} bytes", "1:9", 1);
+        b.append(line("x")).unwrap();
+        assert!(b.prepare().unwrap_err().contains("not plain UTF-8"));
+        assert!(b.shown().contains("- 2026-12-09: x"), "kept and shown here");
     }
 
     #[test]
     fn caps_are_said_plainly() {
         let mut a = About::default();
-        a.read(&"x".repeat(NOTE_MAX - 10), 1);
+        read(&mut a, &"x".repeat(NOTE_MAX - 10), 1);
         assert!(a
             .append(line("this line does not fit"))
             .unwrap_err()
             .contains("32 KiB"));
         assert!(a.replace(&"y".repeat(NOTE_MAX + 1)).is_err());
         let mut b = About::default();
+        read(&mut b, &"w".repeat(40 << 10), 1);
         b.replace(&"z".repeat(NOTE_MAX)).unwrap();
-        assert!(b.prepare(&"w".repeat(MERGED_MAX)).is_err());
+        b.prepare().unwrap();
+        // Someone rewrote it there: both sides together are over the cap.
+        let there = "v".repeat(40 << 10);
+        assert!(b.changed(&there, &cksum(there.as_bytes()), 2));
+        assert!(b.prepare().unwrap_err().contains("over 64 KiB"));
         assert!(b.problem.is_some());
         assert!(project_append(&"p".repeat(NOTE_MAX), "- d: x").is_err());
         assert_eq!(project_append("a", "- d: x").unwrap(), "a\n- d: x");

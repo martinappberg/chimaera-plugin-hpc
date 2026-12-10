@@ -89,22 +89,41 @@ pub fn tools() -> Vec<ToolDef> {
     ]
 }
 
-/// The one line a starting session gets; none when the list is empty.
-pub fn hook_line(rows: &[Row]) -> Option<String> {
+/// A connection state older than this is not claimed at session start.
+pub const HOOK_FRESH_MS: u64 = 5 * 60_000;
+
+/// The one line a starting session gets; none when the list is empty. A
+/// connection's state is said only when it was checked in the last few
+/// minutes (the hook itself contacts nothing).
+pub fn hook_line(rows: &[Row], now: u64) -> Option<String> {
     if rows.is_empty() {
         return None;
     }
     let each: Vec<String> = rows
         .iter()
-        .map(|r| match state_words(r) {
-            "checking" => r.name.clone(),
-            words => format!("{} ({words})", r.name),
+        .map(|r| {
+            let fresh = r
+                .checked_ms
+                .is_some_and(|t| now.saturating_sub(t) < HOOK_FRESH_MS);
+            match state_words(r) {
+                words @ "this project runs here" => format!("{} ({words})", r.name),
+                words @ ("connected" | "not connected") if fresh => {
+                    format!("{} ({words})", r.name)
+                }
+                _ => r.name.clone(),
+            }
         })
         .collect();
     Some(format!(
         "HPCs this project may use: {}. Call hpc_list for their notes and ssh commands.",
         each.join(", ")
     ))
+}
+
+/// A moment for an agent: the HPC's clock time and how long ago
+/// (`2:20 pm, 3 min ago`).
+fn when(row: &Row, now: u64, then: u64) -> String {
+    format!("{}, {}", row.clock(now, then), ago(now, then))
 }
 
 /// How an agent reaches a connected HPC.
@@ -144,11 +163,17 @@ pub fn list_text(rows: &[(Row, Option<String>)], now: u64) -> String {
             (path, path.as_deref().and_then(|p| command(row, p)))
         {
             out.push_str(&format!("ssh: {cmd}\n"));
-            if row.master != Some(Master::User) {
-                out.push_str(&format!(
-                    "For scp or rsync, use the same socket: scp -o ControlPath={path} … or rsync -e \"ssh -S {path}\" …\n"
-                ));
+            match row.master {
+                Some(Master::Own) => out.push_str(OWN_MASTER_NOTE),
+                Some(Master::App) => out.push_str(&format!(
+                    "For scp or rsync, use the same socket: scp -o ControlPath={path} -o ControlMaster=no -o ProxyCommand=false … or rsync -e \"ssh -S {path} -o ControlMaster=no -o ProxyCommand=false\" …\n"
+                )),
+                _ => {}
             }
+        } else if row.master.is_some() {
+            out.push_str(
+                "Connected, but it goes through another host and its connection can't be used safely from here: ask the user to run what you need in their own terminal.\n",
+            );
         } else {
             out.push_str(&format!(
                 "Not connected: there is no command for it. Ask the user to connect it with hpc_connect (host {}).\n",
@@ -157,7 +182,7 @@ pub fn list_text(rows: &[(Row, Option<String>)], now: u64) -> String {
         }
         let mut about = String::from("About this HPC (shared by every project that uses it");
         if let Some(t) = row.about.read_ms {
-            about.push_str(&format!("; read {}", ago(now, t)));
+            about.push_str(&format!("; read {}", when(row, now, t)));
         }
         about.push(')');
         out.push_str(&note_block(&about, &row.about.shown()));
@@ -166,6 +191,12 @@ pub fn list_text(rows: &[(Row, Option<String>)], now: u64) -> String {
     out.push_str("\nAdd what the next chat should know with hpc_note.");
     out
 }
+
+/// What agents are told about a connection this plugin opened in a job:
+/// the host limits that process (CPU time, priority), so it carries
+/// commands and small copies, not bulk transfers. Kept in one place so it
+/// changes with the host's job `keep` flag.
+pub const OWN_MASTER_NOTE: &str = "This connection is for commands and small copies only: it was opened by the HPC view, which limits it, and a large scp or rsync through it can cut it off. For big transfers, ask the user to run them in their own terminal.\n";
 
 const LINES_SHOWN: usize = 60;
 
@@ -198,7 +229,7 @@ pub fn jobs_text(row: &Row, now: u64, today: &str, workspace: &str, fresh_note: 
             row.name
         );
     };
-    let mut out = format!("Slurm jobs on {} (as of {}", row.name, ago(now, read));
+    let mut out = format!("Slurm jobs on {} (as of {}", row.name, when(row, now, read));
     if !row.readable() {
         out.push_str("; not connected now, so this is the last answer");
     }
@@ -251,14 +282,17 @@ pub fn job_text(row: &Row, id: &str, now: u64, today: &str) -> String {
     let j = &row.jobs;
     let age = j
         .queue_ms
-        .map(|t| format!(" (as of {})", ago(now, t)))
+        .map(|t| format!(" (as of {})", when(row, now, t)))
         .unwrap_or_default();
-    let log = row
-        .logs
-        .get(id)
-        .filter(|p| !p.is_empty())
-        .map(|p| format!("Log: {p}\n"))
-        .unwrap_or_default();
+    let log = match row.logs.get(id) {
+        Some(f) if f.path.is_empty() => String::new(),
+        Some(f) if f.guess => format!(
+            "Log (a guess; Slurm no longer knows this job): {}\n",
+            f.path
+        ),
+        Some(f) => format!("Log: {}\n", f.path),
+        None => String::new(),
+    };
     if let Some(q) = j.queue.iter().find(|q| q.id == id) {
         let mut out = format!(
             "{} ({}) on {}{age}\n{}\n",
@@ -269,7 +303,10 @@ pub fn job_text(row: &Row, id: &str, now: u64, today: &str) -> String {
         );
         out.push_str(&format!("State: {}\n", q.state));
         if !q.cpus.is_empty() {
-            out.push_str(&format!("Asked for: {} CPUs · {} memory\n", q.cpus, q.mem));
+            out.push_str(&format!(
+                "Asked for: {} CPUs · {} memory (Slurm's minimum: per node, or per CPU when the job asked per CPU)\n",
+                q.cpus, q.mem
+            ));
         }
         if let Some(s) = crate::util::slurm_clock(&q.start, today) {
             out.push_str(&format!("Start: {s} (cluster clock)\n"));
@@ -369,7 +406,7 @@ mod tests {
                 name: "gpu-cluster".into(),
                 host: Some("gpu-cluster".into()),
                 kind: Kind::Slurm,
-                checked: true,
+                checked_ms: Some(0),
                 master: Some(Master::Own),
                 project: "Account: lab-gpu".into(),
                 ..Row::default()
@@ -378,7 +415,7 @@ mod tests {
                 id: "srv".into(),
                 name: "node-12".into(),
                 host: Some("me@node-12".into()),
-                checked: true,
+                checked_ms: Some(0),
                 ..Row::default()
             },
         ]
@@ -386,23 +423,31 @@ mod tests {
 
     #[test]
     fn hook_and_list() {
-        assert_eq!(hook_line(&[]), None);
+        assert_eq!(hook_line(&[], 0), None);
         let r = rows();
         assert_eq!(
-            hook_line(&r).unwrap(),
+            hook_line(&r, 60_000).unwrap(),
             "HPCs this project may use: alpha (this project runs here), gpu-cluster (connected), node-12 (not connected). Call hpc_list for their notes and ssh commands."
+        );
+        // An old check is not claimed.
+        assert_eq!(
+            hook_line(&r, HOOK_FRESH_MS).unwrap(),
+            "HPCs this project may use: alpha (this project runs here), gpu-cluster, node-12. Call hpc_list for their notes and ssh commands."
         );
         let with_paths: Vec<(Row, Option<String>)> = r
             .into_iter()
             .map(|row| {
-                let p = row.master.map(|_| "~/.ssh/chimaera-hpc-abc".to_string());
+                let p = row.master.map(|_| "~/.ssh/chpc-abc".to_string());
                 (row, p)
             })
             .collect();
         let t = list_text(&with_paths, 0);
         assert!(t.contains(
-            "ssh: ssh -S ~/.ssh/chimaera-hpc-abc -o ControlMaster=no -o BatchMode=yes gpu-cluster"
+            "ssh: ssh -S ~/.ssh/chpc-abc -o ControlMaster=no -o BatchMode=yes -o ProxyCommand=false gpu-cluster"
         ));
+        // No bulk-transfer hint for a connection opened in a job.
+        assert!(t.contains("commands and small copies only"));
+        assert!(!t.contains("rsync -e"));
         assert!(t.contains("Account: lab-gpu"));
         assert!(t.contains("Not connected: there is no command for it"));
         assert!(t.contains("run Slurm commands directly"));
@@ -412,9 +457,9 @@ mod tests {
     #[test]
     fn jobs_answers() {
         let mut r = rows().remove(0);
-        r.jobs.finished = parse_sacct("8|TIMEOUT|0:0|01:00:00|00:30:00|2|4G||1|2026-12-08T10:00:00|/elsewhere|old\n8.batch|TIMEOUT|0:0|01:00:00|00:30:00|2||2G|1|x||batch\n").jobs;
+        r.jobs.finished = parse_sacct("8|TIMEOUT|0:0|01:00:00|00:30:00|2|4G||1|2026-12-08T10:00:00|/elsewhere|1|old\n8.batch|TIMEOUT|0:0|01:00:00|00:30:00|2||2G|1|x||1|batch\n").jobs;
         let t = jobs_text(&r, 120_000, "2026-12-09", "/w/p", "");
-        assert!(t.contains("as of 2 min ago"), "{t}");
+        assert!(t.contains(" UTC, 2 min ago)"), "{t}");
         assert!(t.contains("train (7): Running on node-1 · 10 min left"));
         assert!(t.contains("The user's other jobs here:\n- old (8): Ran out of time · ran 1 h · used 2 of 4 GB · 0.5 of 2 CPUs"), "{t}");
         let one = job_text(&r, "8", 120_000, "2026-12-09");

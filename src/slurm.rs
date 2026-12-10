@@ -14,10 +14,11 @@ use crate::util::{duration, slurm_clock, slurm_secs};
 pub const SQUEUE_FORMAT: &str = "%i|%F|%K|%T|%r|%N|%L|%S|%M|%C|%m|%Z|%j";
 const SQUEUE_FIELDS: usize = 13;
 
-/// `sacct -P -o`: the name last for the same reason.
+/// `sacct -P -o`: the name last for the same reason. `NTasks` says how
+/// many tasks a step ran, because `MaxRSS` is its largest single task.
 pub const SACCT_FIELDS: &str =
-    "JobID,State,ExitCode,Elapsed,TotalCPU,AllocCPUS,ReqMem,MaxRSS,NNodes,End,WorkDir,JobName";
-const SACCT_COUNT: usize = 12;
+    "JobID,State,ExitCode,Elapsed,TotalCPU,AllocCPUS,ReqMem,MaxRSS,NNodes,End,WorkDir,NTasks,JobName";
+const SACCT_COUNT: usize = 13;
 
 /// Rows kept from one answer (the view shows at most 200 a list).
 pub const KEEP_MAX: usize = 500;
@@ -62,7 +63,11 @@ pub struct FinishedJob {
     pub cpu_s: Option<u64>,
     pub cpus: u64,
     pub req_mem: Option<u64>,
+    /// The largest single task's peak memory (`MaxRSS`), over all steps.
     pub max_rss: Option<u64>,
+    /// How many tasks ran in the step that peak came from.
+    #[serde(default)]
+    pub rss_tasks: u64,
     pub workdir: String,
     pub end: String,
     /// An array: how many tasks ended each way (`COMPLETED` → 8).
@@ -349,12 +354,16 @@ pub fn req_mem(text: &str, cpus: u64, nodes: u64) -> Option<u64> {
 }
 
 /// `sacct -n -P -o SACCT_FIELDS` → ended jobs (steps folded into their
-/// job, an array's tasks into one row), newest first.
+/// job, an array's tasks into one row), newest first. sacct lists oldest
+/// first, so a long answer keeps its last lines, and the cap applies only
+/// after steps and array tasks are folded.
 pub fn parse_sacct(text: &str) -> Sacct {
     let mut out = Sacct::default();
     let mut by_base: BTreeMap<String, FinishedJob> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
-    for line in text.lines().take(LINES_MAX) {
+    let all: Vec<&str> = text.lines().collect();
+    let skip = all.len().saturating_sub(LINES_MAX);
+    for line in all.into_iter().skip(skip) {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() {
             continue;
@@ -380,9 +389,6 @@ pub fn parse_sacct(text: &str) -> Sacct {
             None => (f[0].to_string(), None),
         };
         if !by_base.contains_key(&base) {
-            if by_base.len() >= KEEP_MAX * 4 {
-                continue;
-            }
             order.push(base.clone());
         }
         let job = by_base.entry(base.clone()).or_insert_with(|| FinishedJob {
@@ -391,12 +397,15 @@ pub fn parse_sacct(text: &str) -> Sacct {
         });
         let rss = size(f[7], 1 << 10);
         if let Some(r) = rss {
-            job.max_rss = Some(job.max_rss.map_or(r, |m| m.max(r)));
+            if job.max_rss.is_none_or(|m| r > m) {
+                job.max_rss = Some(r);
+                job.rss_tasks = f[11].parse().unwrap_or(1);
+            }
         }
         if step.is_none() {
             let cpus: u64 = f[5].parse().unwrap_or(0);
             let nodes: u64 = f[8].parse().unwrap_or(1);
-            job.name = f[11].to_string();
+            job.name = f[12].to_string();
             job.state = word(f[1]);
             job.exit = f[2].to_string();
             job.elapsed_s = slurm_secs(f[3]);
@@ -433,7 +442,10 @@ pub fn parse_sacct(text: &str) -> Sacct {
                         *counts.entry(job.state.clone()).or_default() += 1;
                     }
                     row.elapsed_s = row.elapsed_s.max(job.elapsed_s);
-                    row.max_rss = row.max_rss.max(job.max_rss);
+                    if job.max_rss > row.max_rss {
+                        row.max_rss = job.max_rss;
+                        row.rss_tasks = job.rss_tasks;
+                    }
                     if job.end > row.end {
                         row.end = job.end.clone();
                     }
@@ -491,7 +503,9 @@ fn num(x: f64) -> String {
 }
 
 /// `used 6 of 64 GB · 2 of 16 CPUs`, from what Slurm recorded; the parts
-/// it did not record are left out.
+/// it did not record are left out. `MaxRSS` is one task's peak, so a step
+/// of several tasks says so (`2 GB a task at most (16 tasks), asked 64
+/// GB`) instead of comparing one task with the whole request.
 pub fn usage(job: &FinishedJob) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(rss) = job.max_rss {
@@ -499,13 +513,19 @@ pub fn usage(job: &FinishedJob) -> Option<String> {
             b if b >= 1 << 30 => ("GB", (1u64 << 30) as f64),
             _ => ("MB", (1u64 << 20) as f64),
         };
-        match job.req_mem {
-            Some(req) if req > 0 => parts.push(format!(
-                "{} of {} {unit}",
-                num(rss as f64 / div),
+        let peak = num(rss as f64 / div);
+        match job.req_mem.filter(|r| *r > 0) {
+            Some(req) if job.rss_tasks > 1 => parts.push(format!(
+                "{peak} {unit} a task at most ({} tasks), asked {} {unit}",
+                job.rss_tasks,
                 num(req as f64 / div)
             )),
-            _ => parts.push(format!("{} {unit}", num(rss as f64 / div))),
+            Some(req) => parts.push(format!("{peak} of {} {unit}", num(req as f64 / div))),
+            None if job.rss_tasks > 1 => parts.push(format!(
+                "{peak} {unit} a task at most ({} tasks)",
+                job.rss_tasks
+            )),
+            None => parts.push(format!("{peak} {unit}")),
         }
     }
     if let (Some(cpu), Some(el)) = (job.cpu_s, job.elapsed_s) {
@@ -645,6 +665,25 @@ pub fn valid_job_id(id: &str) -> bool {
     }
 }
 
+/// A line Slurm printed instead of an answer, in this plugin's words, with
+/// the line itself as a quiet detail when it is not one it knows.
+pub fn plain_problem(line: &str) -> (String, Option<String>) {
+    let l = line.trim();
+    if l.contains("Unable to contact slurm controller") || l.contains("Socket timed out") {
+        return (
+            "Slurm's controller did not answer; this is the last answer.".into(),
+            None,
+        );
+    }
+    if l.contains("Invalid user") {
+        return ("Slurm does not know this user here.".into(), None);
+    }
+    (
+        "Slurm did not answer as expected.".into(),
+        (!l.is_empty()).then(|| crate::util::clip(l, 300).to_string()),
+    )
+}
+
 /// Whether `dir` is `root` or inside it.
 pub fn inside(dir: &str, root: &str) -> bool {
     let root = root.trim_end_matches('/');
@@ -751,17 +790,17 @@ mod tests {
     // array of three tasks, an old-style per-CPU ReqMem, a running job (left
     // to squeue), a cancelled one with "by <uid>".
     const SACCT: &str = "\
-5001|COMPLETED|0:0|02:10:00|04:20:00|16|64G||1|2026-12-08T12:10:00|/home/u/proj/run|align
-5001.batch|COMPLETED|0:0|02:10:00|04:19:00|16||6442450K|1|2026-12-08T12:10:00||batch
-5001.extern|COMPLETED|0:0|02:10:00|00:00:01|16||1024K|1|2026-12-08T12:10:00||extern
-5002|FAILED|1:0|00:05:00|00:04:00|1|4000Mc||1|2026-12-08T13:00:00|/home/u/proj|qc
-5002.batch|FAILED|1:0|00:05:00|00:04:00|1||900M|1|2026-12-08T13:00:00||batch
-5100_1|COMPLETED|0:0|00:10:00|00:09:00|1|2Gn||1|2026-12-08T14:00:00|/home/u/proj|sweep
-5100_1.batch|COMPLETED|0:0|00:10:00|00:09:00|1||1G|1|2026-12-08T14:00:00||batch
-5100_2|COMPLETED|0:0|00:12:00|00:11:00|1|2Gn||1|2026-12-08T14:02:00|/home/u/proj|sweep
-5100_3|OUT_OF_MEMORY|0:125|00:01:00|00:00:50|1|2Gn||1|2026-12-08T14:03:00|/home/u/proj|sweep
-5200|RUNNING|0:0|00:30:00|00:00:00|4|8G||1|Unknown|/home/u/proj|still
-5300|CANCELLED by 1001|0:0|00:00:30|00:00:01|2|1G||1|2026-12-08T15:00:00|/home/u|stopped
+5001|COMPLETED|0:0|02:10:00|04:20:00|16|64G||1|2026-12-08T12:10:00|/home/u/proj/run|1|align
+5001.batch|COMPLETED|0:0|02:10:00|04:19:00|16||6442450K|1|2026-12-08T12:10:00||1|batch
+5001.extern|COMPLETED|0:0|02:10:00|00:00:01|16||1024K|1|2026-12-08T12:10:00||1|extern
+5002|FAILED|1:0|00:05:00|00:04:00|1|4000Mc||1|2026-12-08T13:00:00|/home/u/proj|1|qc
+5002.batch|FAILED|1:0|00:05:00|00:04:00|1||900M|1|2026-12-08T13:00:00||1|batch
+5100_1|COMPLETED|0:0|00:10:00|00:09:00|1|2Gn||1|2026-12-08T14:00:00|/home/u/proj|1|sweep
+5100_1.batch|COMPLETED|0:0|00:10:00|00:09:00|1||1G|1|2026-12-08T14:00:00||1|batch
+5100_2|COMPLETED|0:0|00:12:00|00:11:00|1|2Gn||1|2026-12-08T14:02:00|/home/u/proj|1|sweep
+5100_3|OUT_OF_MEMORY|0:125|00:01:00|00:00:50|1|2Gn||1|2026-12-08T14:03:00|/home/u/proj|1|sweep
+5200|RUNNING|0:0|00:30:00|00:00:00|4|8G||1|Unknown|/home/u/proj|1|still
+5300|CANCELLED by 1001|0:0|00:00:30|00:00:01|2|1G||1|2026-12-08T15:00:00|/home/u|1|stopped
 ";
 
     #[test]
@@ -800,6 +839,49 @@ mod tests {
     }
 
     #[test]
+    fn many_tasks_say_their_peak_is_per_task() {
+        let s = parse_sacct(
+            "6001|COMPLETED|0:0|01:00:00|16:00:00|16|64G||1|2026-12-08T12:00:00|/w|1|mpi\n\
+             6001.0|COMPLETED|0:0|01:00:00|16:00:00|16||2G|1|2026-12-08T12:00:00||16|orted\n\
+             6001.batch|COMPLETED|0:0|01:00:00|00:00:01|16||100M|1|2026-12-08T12:00:00||1|batch\n",
+        );
+        let j = &s.jobs[0];
+        assert_eq!((j.max_rss, j.rss_tasks), (Some(2 << 30), 16));
+        assert_eq!(
+            usage(j).unwrap(),
+            "used 2 GB a task at most (16 tasks), asked 64 GB · 16 of 16 CPUs"
+        );
+    }
+
+    #[test]
+    fn a_long_answer_keeps_the_newest_jobs() {
+        // sacct lists oldest first; 30 000 lines: the newest must stay, and
+        // an array of many tasks folds before any cap.
+        let mut text = String::new();
+        for i in 0..29_000u32 {
+            text.push_str(&format!(
+                "{}|COMPLETED|0:0|00:01:00|00:01:00|1|1G||1|2026-12-08T{:02}:{:02}:00|/w|1|old\n",
+                10_000 + i,
+                (i / 60) % 24,
+                i % 60
+            ));
+        }
+        for t in 0..1000u32 {
+            text.push_str(&format!(
+                "90000_{t}|COMPLETED|0:0|00:01:00|00:01:00|1|1G||1|2026-12-09T10:00:00|/w|1|sweep\n"
+            ));
+        }
+        let s = parse_sacct(&text);
+        assert_eq!(s.jobs.len(), KEEP_MAX);
+        assert_eq!(s.jobs[0].id, "90000");
+        assert_eq!(s.jobs[0].array.as_ref().unwrap()["COMPLETED"], 1000);
+        assert!(
+            s.jobs.iter().all(|j| j.id.as_str() >= "20000"),
+            "the oldest lines are the ones dropped"
+        );
+    }
+
+    #[test]
     fn accounting_off_says_so() {
         let s = parse_sacct("sacct: error: Slurm accounting storage is disabled\n");
         assert!(s.accounting_off);
@@ -807,6 +889,17 @@ mod tests {
         let s = parse_sacct("sacct: error: Problem talking to the database: Connection refused\n");
         assert!(!s.accounting_off);
         assert_eq!(s.errors.len(), 1);
+    }
+
+    #[test]
+    fn problems_in_plain_words() {
+        let (h, d) = plain_problem(
+            "slurm_load_jobs error: Unable to contact slurm controller (connect failure)",
+        );
+        assert!(h.contains("did not answer") && d.is_none());
+        let (h, d) = plain_problem("squeue: error: remote something");
+        assert_eq!(h, "Slurm did not answer as expected.");
+        assert_eq!(d.as_deref(), Some("squeue: error: remote something"));
     }
 
     #[test]

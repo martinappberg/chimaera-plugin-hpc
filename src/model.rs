@@ -30,6 +30,10 @@ pub const RESOLVE_EVERY_MS: u64 = 10 * 60_000;
 pub const PENDING_MAX: usize = 3 * HPCS_MAX + 8;
 /// Jobs this plugin has started and not yet heard back from.
 pub const FLIGHTS_MAX: usize = 4;
+/// Log paths kept, across every HPC.
+pub const LOGS_MAX: usize = 50;
+/// A note being edited holds off redraws for at most this long.
+pub const EDIT_HOLD_MS: u64 = 15 * 60_000;
 /// A job not heard of for this long is given up on (its event was lost).
 pub const FLIGHT_STALE_MS: u64 = 15 * 60_000;
 
@@ -115,6 +119,18 @@ pub fn slug(text: &str) -> String {
     }
 }
 
+/// The name an HPC is shown by: what was given (whitespace folded, at most
+/// 64 bytes), else the host without `user@`.
+pub fn clean_name(name: &str, host: &str) -> String {
+    let n = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = crate::util::clip(&n, 64).to_string();
+    if n.is_empty() {
+        default_name(host)
+    } else {
+        n
+    }
+}
+
 /// A display name for a host: the part after `user@`.
 pub fn default_name(host: &str) -> String {
     host.rsplit('@').next().unwrap_or(host).to_string()
@@ -148,15 +164,19 @@ impl Project {
         if self.hpcs.len() >= HPCS_MAX {
             return Err(format!("A project lists at most {HPCS_MAX} HPCs."));
         }
-        let name = {
-            let n = name.split_whitespace().collect::<Vec<_>>().join(" ");
-            let n = crate::util::clip(&n, 64).to_string();
-            if n.is_empty() {
-                default_name(&host)
-            } else {
-                n
-            }
-        };
+        let name = clean_name(name, &host);
+        // Agents name an HPC by its name or host: two alike would be
+        // ambiguous.
+        if let Some(h) = self.hpcs.iter().find(|h| {
+            h.name.eq_ignore_ascii_case(&name)
+                || h.host.eq_ignore_ascii_case(&name)
+                || h.name.eq_ignore_ascii_case(&host)
+        }) {
+            return Err(format!(
+                "{} is already the name of an HPC in this project; give this one another name.",
+                h.name
+            ));
+        }
         let base = slug(&name);
         let base = if base == OWN_ID {
             "hpc-here".into()
@@ -216,20 +236,21 @@ impl Project {
 }
 
 /// The HPC this project runs on: found once by running `squeue --version`
-/// here (durable state).
+/// here (durable state). "No Slurm" is concluded only when `squeue` is not
+/// there; a timeout or a refused job tries again later.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Own {
-    /// The detection ran to its end.
+    /// The detection reached an answer.
     #[serde(default)]
     pub done: bool,
     #[serde(default)]
     pub slurm: bool,
     #[serde(default)]
     pub cluster: Option<String>,
+    /// `scontrol show config` was asked (it reaches the controller, so
+    /// only once the view is drawn).
     #[serde(default)]
-    pub user: Option<String>,
-    #[serde(default)]
-    pub home: Option<String>,
+    pub config_tried: bool,
 }
 
 impl Own {
@@ -238,14 +259,12 @@ impl Own {
             .clone()
             .unwrap_or_else(|| "this cluster".into())
     }
+}
 
-    /// The shared note's path here, once the home folder is known.
-    pub fn about_path(&self) -> Option<String> {
-        self.home
-            .as_deref()
-            .filter(|h| h.starts_with('/'))
-            .map(|h| format!("{}/.chimaera/hpc-about.md", h.trim_end_matches('/')))
-    }
+/// Whether `squeue --version` answered that there is no Slurm here: the
+/// program is missing (refused as not found, or the shell's 127).
+pub fn no_slurm(exit: Option<i32>, error: &str) -> bool {
+    exit == Some(127) || error.contains("not found") || error.contains("No such file")
 }
 
 /// An HPC's last Slurm answer (`output:slurm/<id>.json`).
@@ -262,31 +281,53 @@ pub struct Jobs {
     pub finished: Vec<FinishedJob>,
     #[serde(default)]
     pub accounting_off: bool,
+    /// What went wrong, in plain words, and Slurm's own line (shown quietly).
     #[serde(default)]
     pub problem: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
-/// One thing to do, as a job (or, for a remote HPC, one ssh call).
+/// One thing to do, as a job (for another HPC, one ssh call).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum Step {
+    /// `squeue --version` here: local, no controller.
     OwnVersion,
+    /// `scontrol show config` here: the cluster's name (asks the controller).
     OwnConfig,
-    OwnUser,
-    OwnHome,
-    OwnQueue,
-    OwnFinished,
-    OwnAbout,
-    OwnMkdir,
-    OwnWrite,
-    Resolve { hpc: String },
-    Check { hpc: String, master: Master },
-    Connect { hpc: String },
-    Disconnect { hpc: String },
-    Read { hpc: String },
-    Write { hpc: String },
-    Cancel { hpc: String, job: String },
-    Log { hpc: String, job: String },
+    Resolve {
+        hpc: String,
+    },
+    /// `ssh -O check` (local). `then_read`: a live answer may lead to a
+    /// read; only the view's own drawing, a person's action or an agent's
+    /// tool sets it, never a hook.
+    Check {
+        hpc: String,
+        master: Master,
+        #[serde(default)]
+        then_read: bool,
+    },
+    Connect {
+        hpc: String,
+    },
+    Disconnect {
+        hpc: String,
+    },
+    Read {
+        hpc: String,
+    },
+    Write {
+        hpc: String,
+    },
+    Cancel {
+        hpc: String,
+        job: String,
+    },
+    Log {
+        hpc: String,
+        job: String,
+    },
 }
 
 impl Step {
@@ -306,7 +347,7 @@ impl Step {
 
     /// Whether it reads the scheduler (the 60 s floor counts it).
     pub fn scheduler_read(&self) -> bool {
-        matches!(self, Step::OwnQueue | Step::Read { .. })
+        matches!(self, Step::Read { .. })
     }
 }
 
@@ -350,14 +391,21 @@ pub struct Live {
     /// When the last scheduler read started (the 60 s floor).
     #[serde(default)]
     pub read_ms: u64,
-    /// A read was asked for once the check says live.
-    #[serde(default)]
-    pub want_read: bool,
-    /// Log files found, by job id: the path Slurm writes to.
-    #[serde(default)]
-    pub logs: BTreeMap<String, String>,
+    /// What went wrong, in plain words, and ssh's own line (shown quietly).
     #[serde(default)]
     pub problem: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// A job's log, as found: the path Slurm writes to, or a guess at it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub path: String,
+    #[serde(default)]
+    pub guess: bool,
+    #[serde(default)]
+    pub at: u64,
 }
 
 pub fn master_key(m: Master) -> &'static str {
@@ -394,13 +442,19 @@ impl Live {
         now.saturating_sub(self.read_ms) >= READ_FLOOR_MS
     }
 
-    /// The master's socket and whether reads over it can be guarded.
-    pub fn socket(&self) -> Option<(Master, String, bool)> {
+    /// The live master's socket.
+    pub fn socket(&self) -> Option<(Master, String)> {
         let m = self.master()?;
         let r = self.resolved.clone().unwrap_or_default();
-        let path = crate::ssh::socket(m, &r)?;
-        let guard = crate::ssh::can_guard(&path, &r);
-        Some((m, path, guard))
+        Some((m, crate::ssh::socket(m, &r)?))
+    }
+
+    /// The live master's socket, when something may run over it: only a
+    /// socket a read can name without any chance of a new connection.
+    pub fn read_socket(&self) -> Option<(Master, String)> {
+        let (m, path) = self.socket()?;
+        let r = self.resolved.clone().unwrap_or_default();
+        crate::ssh::can_guard(&path, &r).then_some((m, path))
     }
 
     /// The next master to check after `m` in a chain (the user's own only
@@ -436,6 +490,26 @@ pub struct Ui {
     /// The last thing worth saying (an action's outcome).
     #[serde(default)]
     pub message: Option<String>,
+    /// The HPC whose notes and jobs are shown (one at a time, so the view
+    /// stays small); None: the default one.
+    #[serde(default)]
+    pub open: Option<String>,
+    /// Extra pages of jobs shown for the open HPC.
+    #[serde(default)]
+    pub more: u32,
+    /// A note being edited: (hpc, `about` or `project`, since when). While
+    /// it is, nothing redraws the view by itself (a redraw resets a field).
+    #[serde(default)]
+    pub editing: Option<(String, String, u64)>,
+}
+
+impl Ui {
+    /// Whether a person is editing a note now.
+    pub fn editing_now(&self, now: u64) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|(_, _, at)| now.saturating_sub(*at) < EDIT_HOLD_MS)
+    }
 }
 
 /// The runtime (memory state).
@@ -467,6 +541,9 @@ pub struct Runtime {
     /// The arguments of agents' calls waiting on a job, by job id.
     #[serde(default)]
     pub waits: BTreeMap<String, serde_json::Value>,
+    /// Logs found, by `<hpc>/<job>`, at most [`LOGS_MAX`] in all.
+    #[serde(default)]
+    pub logs: BTreeMap<String, Found>,
 }
 
 impl Runtime {
@@ -540,6 +617,31 @@ impl Runtime {
             && now.saturating_sub(self.idle_ms) >= READ_FLOOR_MS
     }
 
+    /// Remember a log; the oldest goes once there are [`LOGS_MAX`].
+    pub fn found_log(&mut self, hpc: &str, job: &str, found: Found) {
+        self.logs.insert(format!("{hpc}/{job}"), found);
+        while self.logs.len() > LOGS_MAX {
+            let oldest = self
+                .logs
+                .iter()
+                .min_by_key(|(_, f)| f.at)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => self.logs.remove(&k),
+                None => break,
+            };
+        }
+    }
+
+    /// One HPC's logs, by job id.
+    pub fn logs_of(&self, hpc: &str) -> BTreeMap<String, Found> {
+        let prefix = format!("{hpc}/");
+        self.logs
+            .iter()
+            .filter_map(|(k, f)| Some((k.strip_prefix(&prefix)?.to_string(), f.clone())))
+            .collect()
+    }
+
     pub fn marker_seed(&mut self, now: u64) -> u64 {
         self.seq += 1;
         now.wrapping_mul(1_000_003).wrapping_add(self.seq)
@@ -547,18 +649,19 @@ impl Runtime {
 }
 
 /// The steps that bring what the view shows up to date (local checks, and
-/// reads over live masters within the floor). `force`: the Refresh button
-/// (checks again at once; reads still keep the floor).
+/// reads over live masters within the floor). Only the view's drawing and
+/// the Refresh button call it, so its checks may lead to reads. `force`:
+/// Refresh (checks again at once; reads still keep the floor).
 pub fn plan(project: &Project, own: &Own, rt: &mut Runtime, now: u64, force: bool) -> Vec<Step> {
     let mut steps = Vec::new();
     if !own.done {
         steps.push(Step::OwnVersion);
     } else if own.slurm {
-        let live = rt.live(OWN_ID);
-        if live.read_due(now) {
-            steps.push(Step::OwnQueue);
-            steps.push(Step::OwnFinished);
-            steps.push(Step::OwnAbout);
+        if !own.config_tried {
+            steps.push(Step::OwnConfig);
+        }
+        if rt.live(OWN_ID).read_due(now) {
+            steps.push(Step::Read { hpc: OWN_ID.into() });
         }
     }
     for h in &project.hpcs {
@@ -574,10 +677,10 @@ pub fn plan(project: &Project, own: &Own, rt: &mut Runtime, now: u64, force: boo
                 steps.push(Step::Check {
                     hpc: h.id.clone(),
                     master: m,
+                    then_read: true,
                 });
             }
-            live.want_read = true;
-        } else if live.master().is_some() && live.read_due(now) {
+        } else if live.read_socket().is_some() && live.read_due(now) {
             steps.push(Step::Read { hpc: h.id.clone() });
         }
     }
@@ -601,8 +704,16 @@ mod tests {
         );
         assert!(p.add("ALPHA", "", 3).unwrap_err().contains("already"));
         assert!(p.add("-oProxyCommand=x", "", 3).is_err());
-        let id3 = p.add("alpha2", "Alpha main", 3).unwrap();
+        assert!(p
+            .add("alpha2", "Alpha main", 3)
+            .unwrap_err()
+            .contains("another name"));
+        let id3 = p.add("alpha2", "Alpha-main", 3).unwrap();
         assert_eq!(id3, "alpha-main-2");
+        assert!(
+            p.add("gpu-cluster.example.org", "", 3).is_err(),
+            "a name already taken"
+        );
         assert_eq!(p.add("x", "here", 4).unwrap(), "hpc-here");
         assert_eq!(p.find("alpha main").unwrap().id, "alpha-main");
         assert_eq!(p.find("alpha2").unwrap().id, "alpha-main-2");
@@ -676,7 +787,7 @@ mod tests {
         // A tool's job alongside does not hold the chain.
         rt.started(Flight {
             job: "t1".into(),
-            step: Step::OwnQueue,
+            step: Step::Read { hpc: OWN_ID.into() },
             at: 10,
             chain: false,
             marker: String::new(),
@@ -748,10 +859,9 @@ mod tests {
         live.saw(Master::Own, true, 5);
         live.saw(Master::App, false, 5);
         assert_eq!(live.master(), Some(Master::Own));
-        let (m, path, guard) = live.socket().unwrap();
         assert_eq!(
-            (m, path.as_str(), guard),
-            (Master::Own, crate::ssh::OWN_PATTERN, true)
+            live.read_socket(),
+            Some((Master::Own, crate::ssh::OWN_PATTERN.to_string()))
         );
         live.resolved = Some(Resolved {
             hash: Some("ab".repeat(20)),
@@ -759,14 +869,21 @@ mod tests {
             control_path: Some("/h/.ssh/cm".into()),
         });
         live.saw(Master::User, true, 6);
-        let (m, path, guard) = live.socket().unwrap();
         assert_eq!(
-            (m, path.as_str(), guard),
-            (Master::User, "/h/.ssh/cm", true)
+            live.read_socket(),
+            Some((Master::User, "/h/.ssh/cm".to_string()))
         );
         live.saw(Master::User, false, 7);
-        let (_, path, _) = live.socket().unwrap();
-        assert_eq!(path, format!("~/.ssh/chimaera-hpc-{}", "ab".repeat(20)));
+        let (_, path) = live.read_socket().unwrap();
+        assert_eq!(path, format!("~/.ssh/chpc-{}", "ab".repeat(20)));
+        // A proxied host whose hash is unknown: connected, but nothing runs
+        // over it (a guard would point at another socket).
+        live.resolved = Some(Resolved {
+            proxied: true,
+            ..Resolved::default()
+        });
+        assert!(live.socket().is_some());
+        assert_eq!(live.read_socket(), None);
     }
 
     #[test]
@@ -785,12 +902,13 @@ mod tests {
                 },
                 Step::Check {
                     hpc: "alpha".into(),
-                    master: Master::User
+                    master: Master::User,
+                    then_read: true,
                 }
             ]
         );
-        assert!(rt.live("alpha").want_read);
-        // Checked and live a moment ago: a read, once a minute.
+        // Checked and live a moment ago: a read, once a minute; the
+        // cluster's name is asked once, from a drawn view only.
         let own = Own {
             done: true,
             slurm: true,
@@ -804,14 +922,17 @@ mod tests {
         assert_eq!(
             steps,
             [
-                Step::OwnQueue,
-                Step::OwnFinished,
-                Step::OwnAbout,
+                Step::OwnConfig,
+                Step::Read { hpc: OWN_ID.into() },
                 Step::Read {
                     hpc: "alpha".into()
                 }
             ]
         );
+        let own = Own {
+            config_tried: true,
+            ..own
+        };
         rt.live("alpha").read_ms = 110_000;
         rt.live(OWN_ID).read_ms = 110_000;
         assert!(plan(&p, &own, &mut rt, 120_000, false).is_empty());
@@ -820,8 +941,51 @@ mod tests {
             plan(&p, &own, &mut rt, 120_000, true),
             [Step::Check {
                 hpc: "alpha".into(),
-                master: Master::App
+                master: Master::App,
+                then_read: true,
             }]
         );
+    }
+
+    #[test]
+    fn logs_are_capped_across_hpcs() {
+        let mut rt = Runtime::default();
+        for i in 0..(LOGS_MAX as u64 + 10) {
+            let hpc = if i % 2 == 0 { "a" } else { "b" };
+            rt.found_log(
+                hpc,
+                &i.to_string(),
+                Found {
+                    path: format!("/w/slurm-{i}.out"),
+                    guess: false,
+                    at: i,
+                },
+            );
+        }
+        assert_eq!(rt.logs.len(), LOGS_MAX);
+        assert!(!rt.logs.contains_key("a/0"), "the oldest went first");
+        assert!(rt.logs_of("b").contains_key("59"));
+        assert!(rt
+            .logs_of("a")
+            .keys()
+            .all(|k| k.parse::<u64>().unwrap() % 2 == 0));
+    }
+
+    #[test]
+    fn the_answer_is_no_slurm_only_when_squeue_is_missing() {
+        assert!(no_slurm(None, "squeue was not found on this host's PATH"));
+        assert!(no_slurm(Some(127), ""));
+        assert!(!no_slurm(None, ""), "a timeout");
+        assert!(!no_slurm(Some(1), "slurm_load_ctl_conf error"));
+        assert!(!no_slurm(None, "too many jobs waiting; try again"));
+    }
+
+    #[test]
+    fn an_edit_holds_redraws_for_a_while_only() {
+        let mut ui = Ui::default();
+        assert!(!ui.editing_now(5));
+        ui.editing = Some(("here".into(), "about".into(), 1000));
+        assert!(ui.editing_now(1000 + EDIT_HOLD_MS - 1));
+        assert!(!ui.editing_now(1000 + EDIT_HOLD_MS));
     }
 }

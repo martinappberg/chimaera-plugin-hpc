@@ -15,12 +15,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::util::sq;
 
-/// Where the Chimaera app keeps its masters (`chimaera-remote`'s
-/// `control_path`, for the default home).
+/// Where a release build of the Chimaera app keeps its masters for the
+/// default home (`chimaera-remote`'s `control_path`: `<data dir>/cm/%C`).
+/// An app with `CHIMAERA_HOME`, a dev build (`~/.chimaera-dev/data`), or a
+/// home too long for a socket path (the app then uses a hashed folder under
+/// `/tmp`) keeps them elsewhere, where this plugin does not look: such a
+/// connection shows as not connected here.
 pub const APP_PATTERN: &str = "~/.chimaera/cm/%C";
 /// This plugin's own masters: one per destination, shared by every project
-/// on this machine.
-pub const OWN_PATTERN: &str = "~/.ssh/chimaera-hpc-%C";
+/// on this machine. Short: a socket path is at most about 104 bytes, and
+/// ssh adds a 17-character temporary suffix while it makes one.
+pub const OWN_PATTERN: &str = "~/.ssh/chpc-%C";
 /// How long a master this plugin opened stays after its last use.
 pub const PERSIST: &str = "2h";
 
@@ -149,6 +154,10 @@ pub fn connect_args(host: &str) -> Vec<String> {
     let mut a = Vec::new();
     for o in [
         "BatchMode=yes".to_string(),
+        // A `RemoteCommand` or `RequestTTY` in the user's config would turn
+        // this into an interactive session or refuse the command.
+        "RemoteCommand=none".into(),
+        "RequestTTY=no".into(),
         "ControlMaster=auto".into(),
         format!("ControlPath={OWN_PATTERN}"),
         format!("ControlPersist={PERSIST}"),
@@ -168,7 +177,7 @@ pub fn connect_args(host: &str) -> Vec<String> {
 pub fn terminal_command(host: &str) -> String {
     format!(
         "ssh -o ControlMaster=auto -o ControlPath={OWN_PATTERN} -o ControlPersist={PERSIST} \
-         -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -fN {}",
+         -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o RemoteCommand=none -fN {}",
         sq(host)
     )
 }
@@ -186,38 +195,88 @@ pub fn exit_args(path: &str, host: &str) -> Vec<String> {
 }
 
 /// A command run over a live master, never a new connection (see the
-/// module note). `guard` is false only when the socket is a pattern and the
-/// host is proxied: a `ProxyCommand` would then point `%C` elsewhere.
-pub fn over_master_args(path: &str, guard: bool, host: &str, remote: &str) -> Vec<String> {
-    let mut a: Vec<String> = vec![
-        "-o".into(),
-        "BatchMode=yes".into(),
-        "-o".into(),
+/// module note): only for a socket [`can_guard`] accepts.
+pub fn over_master_args(path: &str, host: &str, remote: &str) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    for o in [
+        "BatchMode=yes".to_string(),
         "ControlMaster=no".into(),
-        "-o".into(),
         format!("ControlPath={path}"),
-    ];
-    if guard {
-        a.extend(["-o".into(), "ProxyCommand=false".into()]);
+        "ProxyCommand=false".into(),
+        "RemoteCommand=none".into(),
+        "RequestTTY=no".into(),
+    ] {
+        a.push("-o".into());
+        a.push(o);
     }
     a.extend(["--".into(), host.into(), remote.into()]);
     a
 }
 
-/// Whether a read over `path` can carry the `ProxyCommand=false` guard.
+/// Whether `ProxyCommand=false` leaves `path` naming the same socket: a
+/// literal path always; a pattern only when the host has no proxy (a
+/// command-line `ProxyCommand` replaces a `ProxyJump`, which `%C` hashes).
+/// When it can't, nothing runs over that master.
 pub fn can_guard(path: &str, r: &Resolved) -> bool {
     !path.contains('%') || !r.proxied
 }
 
-/// The command an agent runs to use the live master.
+/// The command an agent runs to use the live master. For a socket other
+/// than the user's own, it can never open a connection or a master of its
+/// own: a closed socket fails plainly instead of signing in again.
 pub fn agent_command(master: Master, path: &str, host: &str) -> String {
     match master {
         Master::User => format!("ssh {}", sq(host)),
         _ => format!(
-            "ssh -S {path} -o ControlMaster=no -o BatchMode=yes {}",
+            "ssh -S {path} -o ControlMaster=no -o BatchMode=yes -o ProxyCommand=false {}",
             sq(host)
         ),
     }
+}
+
+/// An ssh failure in this plugin's words (`HPC`, never another word for
+/// it), and, for a line it does not know, that line as a quiet detail.
+pub fn plain_error(stderr: &str) -> (String, Option<String>) {
+    let s = stderr;
+    let known = [
+        (
+            "Could not resolve hostname",
+            "ssh can't find that host name.",
+        ),
+        (
+            "IDENTIFICATION HAS CHANGED",
+            "The HPC's host key changed; check with its admins.",
+        ),
+        (
+            "Host key verification failed",
+            "ssh doesn't know the HPC's host key yet.",
+        ),
+        ("Permission denied", "The HPC asked for a sign-in."),
+        ("Connection refused", "The HPC refused the connection."),
+        ("timed out", "The HPC did not answer."),
+        ("No route to host", "There is no network route to the HPC."),
+        (
+            "Network is unreachable",
+            "There is no network route to the HPC.",
+        ),
+        (
+            "too long for Unix domain socket",
+            "The connection's socket path is too long for this home folder.",
+        ),
+        ("Connection closed by UNKNOWN", "The connection is closed."),
+        ("Control socket connect", "The connection is closed."),
+        ("kex_exchange_identification", "The connection is closed."),
+        ("Broken pipe", "The connection broke off."),
+        ("Connection reset", "The connection broke off."),
+    ];
+    if let Some((_, words)) = known.iter().find(|(k, _)| s.contains(k)) {
+        return (words.to_string(), None);
+    }
+    let last = last_line(s);
+    (
+        "ssh did not succeed.".into(),
+        (!last.is_empty()).then_some(last),
+    )
 }
 
 /// What `ssh -O check` said.
@@ -310,49 +369,61 @@ pub fn classify_connect(exit: Option<i32>, timed_out: bool, stderr: &str, host: 
             "The connection's socket path is too long for this home folder.".into(),
         );
     }
-    let last = last_line(s);
-    Connect::Failed(if last.is_empty() {
-        format!("ssh to {host} failed.")
-    } else {
-        last
-    })
+    // An unknown line goes to the row's quiet detail, never the headline.
+    Connect::Failed(format!("ssh to {host} failed."))
 }
 
-/// One remote command line for a login shell of any kind (sh, bash, zsh,
-/// csh): the script runs in `sh`, passed as one single-quoted word.
+/// One command line for a login shell of any kind (sh, bash, zsh, csh):
+/// the script runs in `sh`, passed as one single-quoted word. Only for the
+/// write, whose stdin is the note; every other script goes on stdin to
+/// [`READ_COMMAND`], so nothing long or quoted sits on a command line.
 pub fn wrap(script: &str) -> String {
     format!("sh -c {}", sq(script))
 }
+
+/// What runs a script sent on stdin.
+pub const READ_COMMAND: &str = "sh -s";
 
 /// A marker line nobody's note will contain.
 pub fn marker(seed: u64) -> String {
     format!("@@chimaera-hpc-{seed:x}@@")
 }
 
-/// The batched read of an HPC over its master: the shared note, whether
-/// Slurm is there, the user's queue and the last days' finished jobs, each
-/// after a marker line. One line, no single quotes inside.
-pub fn read_script(marker: &str, since: &str) -> String {
+/// The batched read of an HPC: the shared note with its POSIX `cksum`, the
+/// HPC's clock offset, whether Slurm is there, the user's queue and the
+/// last two days' finished jobs, each after a marker line. `/etc/profile`
+/// first (quietly, with no stdin), so Slurm put on the PATH by a profile or
+/// a module system is found. sacct lists oldest first: its newest lines are
+/// kept. One line, no single quotes. Sent on stdin to [`READ_COMMAND`].
+pub fn read_script(marker: &str) -> String {
     format!(
-        "M=\"{marker}\"; echo \"$M begin\"; f=\"$HOME/.chimaera/hpc-about.md\"; \
-         if [ -f \"$f\" ]; then echo \"$M about yes\"; head -c 65537 \"$f\"; echo; else echo \"$M about no\"; fi; \
+        "[ -r /etc/profile ] && . /etc/profile </dev/null >/dev/null 2>&1; \
+         M=\"{marker}\"; echo \"$M begin $(date +%z)\"; f=\"$HOME/.chimaera/hpc-about.md\"; \
+         if [ -f \"$f\" ]; then set -- $(cksum < \"$f\"); echo \"$M about $1:$2\"; head -c 65537 \"$f\"; echo; \
+         else echo \"$M about none\"; fi; \
          if command -v squeue >/dev/null 2>&1; then u=\"${{USER:-$(id -un)}}\"; \
-         echo \"$M squeue\"; squeue -h -u \"$u\" -o \"{q}\" 2>&1 | head -n 5000; \
-         echo \"$M sacct\"; sacct -n -P -u \"$u\" -S {since} -E now -o {a} 2>&1 | head -n 20000; \
-         else echo \"$M noslurm\"; fi; echo \"$M end\"",
+         echo \"$M squeue\"; squeue -h -u \"$u\" -o \"{q}\" </dev/null 2>&1 | head -n 5000; \
+         echo \"$M sacct\"; sacct -n -P -u \"$u\" -S now-2days -E now -o {a} </dev/null 2>&1 | tail -n 20000; \
+         else echo \"$M noslurm\"; fi; echo \"$M end\"\n",
         q = crate::slurm::SQUEUE_FORMAT,
         a = crate::slurm::SACCT_FIELDS,
     )
 }
 
-/// Replaces the shared note with stdin, printing what it replaced first, so
-/// a change made there since the last read is never lost (it is merged and
-/// written again). The file is replaced whole, never half-written.
-pub fn write_script(marker: &str) -> String {
+/// Replaces the shared note with stdin only if it is still what this
+/// project last read (`expect`: its `cksum` as `CRC:SIZE`, or `none` for
+/// no file); else prints `changed` with what is there now, and nothing is
+/// written. The new text goes to a temporary file moved into place, so the
+/// note is never half-written. The check and the move are two commands: a
+/// write landing between them (milliseconds) is the one case not caught.
+/// `expect` must pass [`crate::util::valid_sum`].
+pub fn write_script(marker: &str, expect: &str) -> String {
     format!(
-        "M=\"{marker}\"; d=\"$HOME/.chimaera\"; f=\"$d/hpc-about.md\"; mkdir -p \"$d\" || exit 3; \
-         echo \"$M old\"; if [ -f \"$f\" ]; then head -c 65537 \"$f\"; echo; fi; \
-         t=\"$f.tmp.$$\"; cat > \"$t\" && mv -f \"$t\" \"$f\" && echo \"$M written\"; echo \"$M end\""
+        "M=\"{marker}\"; E=\"{expect}\"; d=\"$HOME/.chimaera\"; f=\"$d/hpc-about.md\"; mkdir -p \"$d\" || exit 3; \
+         if [ -f \"$f\" ]; then set -- $(cksum < \"$f\"); c=\"$1:$2\"; else c=none; fi; \
+         if [ \"$c\" != \"$E\" ]; then echo \"$M changed $c\"; if [ -f \"$f\" ]; then head -c 65537 \"$f\"; echo; fi; \
+         echo \"$M end\"; exit 0; fi; \
+         t=\"$f.tmp.$$\"; cat > \"$t\" && mv -f \"$t\" \"$f\" && echo \"$M written\"; rm -f \"$t\"; echo \"$M end\""
     )
 }
 
@@ -431,7 +502,7 @@ mod tests {
         );
         assert_eq!(
             socket(Master::Own, &r).unwrap(),
-            "~/.ssh/chimaera-hpc-c767865c816631fe8568a0990172a51abf654836"
+            "~/.ssh/chpc-c767865c816631fe8568a0990172a51abf654836"
         );
         // An older ssh prints the token unexpanded; no ControlPath configured.
         let r = parse_resolved("hostname x\nremotecommand %C\ncontrolpath none\n");
@@ -460,9 +531,15 @@ mod tests {
         );
         let c = connect_args("alpha");
         assert_eq!(&c[c.len() - 3..], ["--", "alpha", "true"]);
-        assert!(c.contains(&"BatchMode=yes".to_string()));
-        assert!(c.contains(&"ControlPath=~/.ssh/chimaera-hpc-%C".to_string()));
-        let read = over_master_args("~/.ssh/chimaera-hpc-abc", true, "alpha", "sh -c 'x'");
+        for o in [
+            "BatchMode=yes",
+            "ControlPath=~/.ssh/chpc-%C",
+            "RemoteCommand=none",
+            "RequestTTY=no",
+        ] {
+            assert!(c.contains(&o.to_string()), "{o}");
+        }
+        let read = over_master_args("~/.ssh/chpc-abc", "alpha", "sh -s");
         assert_eq!(
             read,
             [
@@ -471,37 +548,40 @@ mod tests {
                 "-o",
                 "ControlMaster=no",
                 "-o",
-                "ControlPath=~/.ssh/chimaera-hpc-abc",
+                "ControlPath=~/.ssh/chpc-abc",
                 "-o",
                 "ProxyCommand=false",
+                "-o",
+                "RemoteCommand=none",
+                "-o",
+                "RequestTTY=no",
                 "--",
                 "alpha",
-                "sh -c 'x'"
+                "sh -s"
             ]
         );
-        assert!(!over_master_args(OWN_PATTERN, false, "a", "x")
-            .contains(&"ProxyCommand=false".to_string()));
-        assert!(can_guard(
-            "~/.ssh/chimaera-hpc-abc",
-            &Resolved {
-                proxied: true,
-                ..Resolved::default()
-            }
-        ));
-        assert!(!can_guard(
-            OWN_PATTERN,
-            &Resolved {
-                proxied: true,
-                ..Resolved::default()
-            }
-        ));
+        let proxied = Resolved {
+            proxied: true,
+            ..Resolved::default()
+        };
+        assert!(can_guard("~/.ssh/chpc-abc", &proxied));
+        assert!(!can_guard(OWN_PATTERN, &proxied));
         assert!(can_guard(OWN_PATTERN, &Resolved::default()));
         assert_eq!(exit_args("~/.ssh/x", "alpha")[3], "ControlPath=~/.ssh/x");
         assert_eq!(agent_command(Master::User, "", "alpha"), "ssh alpha");
         assert_eq!(
-            agent_command(Master::Own, "~/.ssh/chimaera-hpc-abc", "me@alpha"),
-            "ssh -S ~/.ssh/chimaera-hpc-abc -o ControlMaster=no -o BatchMode=yes me@alpha"
+            agent_command(Master::Own, "~/.ssh/chpc-abc", "me@alpha"),
+            "ssh -S ~/.ssh/chpc-abc -o ControlMaster=no -o BatchMode=yes -o ProxyCommand=false me@alpha"
         );
+        // The longest socket path for a 40-hex hash stays well under the
+        // ~104 bytes a socket may have, with ssh's 17-character suffix, for
+        // a home of up to 30 characters (`/Users/someone-with-a-long-nm`).
+        let home = format!("/{}", "h".repeat(29));
+        let path = OWN_PATTERN
+            .replace('~', &home)
+            .replace("%C", &"a".repeat(40));
+        assert!(path.len() + 17 <= 104, "{}", path.len());
+        assert!(terminal_command("alpha").contains("RemoteCommand=none"));
         assert!(terminal_command("alpha").ends_with("-fN alpha"));
         assert!(!terminal_command("alpha").contains("BatchMode"));
     }
@@ -568,18 +648,42 @@ mod tests {
             matches!(classify_connect(None, true, "", "alpha"), Connect::Failed(m) if m.contains("in time"))
         );
         assert!(matches!(c(""), Connect::Failed(m) if m == "ssh to alpha failed."));
+        // An unknown line never becomes the headline.
+        assert!(
+            matches!(c("remote side said something odd\n"), Connect::Failed(m) if m == "ssh to alpha failed.")
+        );
+    }
+
+    #[test]
+    fn errors_in_plain_words() {
+        assert_eq!(
+            plain_error("Connection closed by UNKNOWN port 65535\n"),
+            ("The connection is closed.".to_string(), None)
+        );
+        assert_eq!(
+            plain_error("ssh: connect to host x port 22: Connection refused\n").0,
+            "The HPC refused the connection."
+        );
+        let (head, detail) = plain_error("remote: something new\n");
+        assert_eq!(head, "ssh did not succeed.");
+        assert_eq!(detail.as_deref(), Some("remote: something new"));
+        assert_eq!(plain_error(""), ("ssh did not succeed.".to_string(), None));
     }
 
     #[test]
     fn scripts_are_one_line_and_quote_safely() {
         let m = marker(0x1234);
-        let read = read_script(&m, "2026-12-07");
-        assert!(!read.contains('\n') && !read.contains('\''));
-        assert!(read.contains("-S 2026-12-07"));
-        let w = wrap(&read);
-        assert!(w.starts_with("sh -c '") && w.ends_with('\''));
-        let write = write_script(&m);
+        let read = read_script(&m);
+        assert_eq!(read.matches('\n').count(), 1);
+        assert!(read.ends_with('\n') && !read.contains('\''));
+        assert!(read.contains("-S now-2days"));
+        assert!(read.contains("tail -n 20000"));
+        assert!(read.starts_with("[ -r /etc/profile ] && . /etc/profile </dev/null"));
+        let write = write_script(&m, "3015617425:6");
         assert!(!write.contains('\n') && !write.contains('\''));
+        assert!(write.contains("E=\"3015617425:6\""));
+        let w = wrap(&write);
+        assert!(w.starts_with("sh -c '") && w.ends_with('\''));
     }
 
     #[test]
