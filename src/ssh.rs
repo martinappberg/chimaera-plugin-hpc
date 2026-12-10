@@ -321,6 +321,8 @@ pub enum Connect {
     /// The sign-in did not finish (a wrong password, a cancel, a host key
     /// not accepted): try again, or sign in from a terminal.
     SignIn(String),
+    /// The person pressed Cancel on ssh's question.
+    Cancelled,
     Failed(String),
 }
 
@@ -329,6 +331,11 @@ pub fn classify_connect(exit: Option<i32>, timed_out: bool, stderr: &str, host: 
         return Connect::Connected;
     }
     let s = stderr;
+    // The view's Cancel on ssh's question: chimaera's helper answers "no
+    // answer", and ssh gives up on that key or prompt.
+    if s.contains("authentication cancelled") || s.contains("read_passphrase: can't open") {
+        return Connect::Cancelled;
+    }
     if s.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") || s.contains("Host key for") {
         return Connect::Failed(format!(
             "{host}'s host key is not the one you connected to before. Check with its admins before you connect."
@@ -647,6 +654,10 @@ mod tests {
         );
         assert!(
             matches!(classify_connect(None, true, "", "alpha"), Connect::SignIn(m) if m.contains("too long"))
+        );
+        assert_eq!(
+            c("authentication cancelled\nu@127.0.0.1: Permission denied (publickey).\n"),
+            Connect::Cancelled
         );
         assert!(matches!(c(""), Connect::Failed(m) if m == "ssh to alpha failed."));
         // An unknown line never becomes the headline.

@@ -71,6 +71,10 @@ pub struct About {
     /// Why the last write could not be made, for the view.
     #[serde(default)]
     pub problem: Option<String>,
+    /// The text a person began editing from: their Save replaces that, so
+    /// what agents added meanwhile stays.
+    #[serde(default)]
+    pub edit_base: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -112,29 +116,48 @@ fn append_line(text: &str, line: &str) -> String {
     }
 }
 
-/// `ops` applied to `current`, the note as the HPC holds it now. A
-/// person's edit whose `base` is not what the HPC holds keeps the HPC's text
-/// and adds theirs below it (only what they added, when they only added at
-/// the end).
+/// A person's edit (`base` → `text`) applied to `current`. When `current`
+/// is `base` with lines added at its end (an agent's note meanwhile), those
+/// lines follow the edit. Otherwise the HPC's text stays and theirs goes
+/// below it (only what they added, when they only added at the end).
+pub fn apply_edit(current: &str, base: &str, text: &str) -> String {
+    let (out, base, text) = (norm(current), norm(base), norm(text));
+    if out == base || out.is_empty() {
+        return text;
+    }
+    if out == text || out.contains(&text) {
+        return out;
+    }
+    // Lines added at the end only: a prefix that ends on a line's end.
+    let after = |whole: &str, start: &str| -> Option<String> {
+        let rest = whole.strip_prefix(start)?;
+        (start.is_empty() || rest.starts_with('\n'))
+            .then(|| rest.trim_start_matches('\n').to_string())
+    };
+    if let Some(theirs) = after(&out, &base) {
+        return if text.is_empty() {
+            theirs
+        } else {
+            format!("{text}\n{theirs}")
+        };
+    }
+    if let Some(added) = after(&text, &base).filter(|_| !base.is_empty()) {
+        return if added.is_empty() {
+            out
+        } else {
+            format!("{out}\n{added}")
+        };
+    }
+    format!("{out}\n\n{text}")
+}
+
+/// `ops` applied to `current`, the note as the HPC holds it now.
 pub fn merge(current: &str, ops: &[Op]) -> String {
     let mut out = norm(current);
     for op in ops {
         match &op.kind {
             OpKind::Append { line } => out = append_line(&out, line),
-            OpKind::Replace { base, text } => {
-                let (base, text) = (norm(base), norm(text));
-                if out == base || out.is_empty() {
-                    out = text;
-                } else if out == text || out.contains(&text) {
-                } else if let Some(added) = text.strip_prefix(&base).filter(|_| !base.is_empty()) {
-                    let added = added.trim_start_matches('\n');
-                    if !added.is_empty() {
-                        out = format!("{out}\n{added}");
-                    }
-                } else {
-                    out = format!("{out}\n\n{text}");
-                }
-            }
+            OpKind::Replace { base, text } => out = apply_edit(&out, base, text),
         }
     }
     out
@@ -155,13 +178,18 @@ impl About {
         Ok(())
     }
 
-    /// A person's edit of what they were shown.
+    /// A person starts editing what they are shown.
+    pub fn begin_edit(&mut self) {
+        self.edit_base = Some(self.shown());
+    }
+
+    /// A person's edit of what they were shown when they began.
     pub fn replace(&mut self, text: &str) -> Result<(), String> {
         let text = norm(text);
         if text.len() > NOTE_MAX {
             return Err(full());
         }
-        let base = self.shown();
+        let base = self.edit_base.take().unwrap_or_else(|| self.shown());
         if base == text {
             return Ok(());
         }
@@ -289,8 +317,13 @@ pub fn project_append(text: &str, line: &str) -> Result<String, String> {
 }
 
 /// A person's edit of the project's note. Err: too long.
-pub fn project_replace(text: &str) -> Result<String, String> {
-    let t = norm(text);
+/// The project's note after a person's edit: `text` replaces `base`, what
+/// they began from, in `current` (an agent's line added meanwhile stays).
+pub fn project_replace(current: &str, base: &str, text: &str) -> Result<String, String> {
+    if norm(text).len() > NOTE_MAX {
+        return Err(full());
+    }
+    let t = apply_edit(current, base, text);
     if t.len() > NOTE_MAX {
         return Err(full());
     }
@@ -300,6 +333,31 @@ pub fn project_replace(text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agents_line_written_while_a_person_edits_stays() {
+        let mut a = About::default();
+        a.read("Scratch is purged.", "1:19", 1);
+        a.begin_edit();
+        // An agent's line, written there while the person types.
+        a.append("- 2026-12-09: login node kills long jobs.".into())
+            .unwrap();
+        let (sent, _) = a.prepare().unwrap();
+        a.written(2);
+        assert!(sent.ends_with("long jobs."));
+        a.replace("Scratch is purged after 90 days.").unwrap();
+        assert_eq!(
+            a.shown(),
+            "Scratch is purged after 90 days.\n- 2026-12-09: login node kills long jobs."
+        );
+        // The project's note, the same way.
+        assert_eq!(
+            project_replace("Account: a\n- line", "Account: a", "Account: b").unwrap(),
+            "Account: b\n- line"
+        );
+        // From an empty note.
+        assert_eq!(apply_edit("- line", "", "Mine"), "Mine\n- line");
+    }
 
     fn line(s: &str) -> String {
         dated_line("2026-12-09", s).unwrap()
@@ -383,7 +441,7 @@ mod tests {
         assert_eq!(expect, cksum(there.as_bytes()));
         assert_eq!(
             out,
-            "Rules: no jobs on login nodes\nData: /data/lab\nScratch: /scratch/u\n- 2026-12-09: a100 nodes need --gres=gpu:a100"
+            "Rules: no jobs on login nodes\nScratch: /scratch/u\nData: /data/lab\n- 2026-12-09: a100 nodes need --gres=gpu:a100"
         );
         // A whole rewrite against a changed note keeps both texts.
         let mut b = About::default();

@@ -65,6 +65,10 @@ fn about_file(id: &str) -> String {
 fn note_file(id: &str) -> String {
     format!("notes/{id}.md")
 }
+/// The project's note as a person began editing it.
+fn note_base_file(id: &str) -> String {
+    format!("notes/{id}.base.md")
+}
 fn jobs_file(id: &str) -> String {
     format!("slurm/{id}.json")
 }
@@ -595,6 +599,7 @@ fn digest(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: Outcome) {
                         });
                     }
                     Connect::SignIn(why) => rt.live(&hpc).connect = Some(Connecting::SignIn(why)),
+                    Connect::Cancelled => rt.live(&hpc).connect = None,
                     Connect::Failed(why) => {
                         let detail = ssh::plain_error(&o.stderr).1;
                         let live = rt.live(&hpc);
@@ -986,7 +991,13 @@ fn screen_of(c: &Ctx, rt: &mut Runtime, now: u64) -> Screen {
         ui: rt.ui.clone(),
         now,
         workspace: platform::roots(c.cx).workspace,
-        busy: rt.busy(),
+        // A sign-in has its own state in its row: "Reading" is for reads.
+        busy: rt
+            .flights
+            .iter()
+            .map(|f| &f.step)
+            .chain(rt.pending.iter())
+            .any(|s| !matches!(s, Step::Connect { .. })),
     }
 }
 
@@ -1014,9 +1025,10 @@ fn ctx(cx: &Context) -> Ctx<'_> {
     }
 }
 
-/// Checks a hook may start: local only (`ssh -G`, `ssh -O check` read this
-/// machine), and none of them leads to a read.
-fn local_checks(c: &Ctx, rt: &mut Runtime) {
+/// Connection checks: local only (`ssh -G`, `ssh -O check` read this
+/// machine). `then_read`: a person's click (Add, Accept) may lead to a
+/// read over an open connection; a hook's never does.
+fn local_checks(c: &Ctx, rt: &mut Runtime, then_read: bool) {
     if !c.own.done {
         rt.enqueue(Step::OwnVersion);
     }
@@ -1032,7 +1044,7 @@ fn local_checks(c: &Ctx, rt: &mut Runtime) {
                 rt.enqueue(Step::Check {
                     hpc: h.id.clone(),
                     master: m,
-                    then_read: false,
+                    then_read,
                 });
             }
         }
@@ -1075,8 +1087,15 @@ fn form_text(p: &Value, key: &str) -> String {
 /// Whether the host goes through another host decides how it connects,
 /// so a fresh resolve comes first.
 fn connect_soon(rt: &mut Runtime, hpc: &str) {
+    // Its section opens: ssh's question shows there.
+    if rt.ui.open.as_deref() != Some(hpc) {
+        rt.ui.open = Some(hpc.to_string());
+        rt.ui.more = 0;
+    }
     let live = rt.live(hpc);
     live.connect = None;
+    live.problem = None;
+    live.detail = None;
     let resolve = live.resolved.is_none();
     if resolve {
         rt.enqueue(Step::Resolve {
@@ -1108,7 +1127,7 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
                 rt.ui.adding = false;
                 rt.ui.add_error = None;
                 rt.ui.open = Some(id);
-                local_checks(c, rt);
+                local_checks(c, rt, true);
             }
             Err(e) => rt.ui.add_error = Some(e),
         },
@@ -1142,6 +1161,15 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
                 _ => "about",
             };
             rt.ui.open = Some(hpc.clone());
+            // What they begin from: their Save replaces only that.
+            if note == "about" {
+                let mut a = about(c.cx, &hpc);
+                a.begin_edit();
+                save_about(c.cx, &hpc, &a);
+            } else {
+                let now = project_note(c.cx, &hpc);
+                platform::output_write(c.cx, &note_base_file(&hpc), now.as_bytes())?;
+            }
             rt.ui.editing = Some((hpc, note.to_string(), c.now));
         }
         "edit-cancel" => rt.ui.editing = None,
@@ -1194,7 +1222,11 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
         }
         "save-project" => {
             rt.ui.editing = None;
-            let t = notes::project_replace(&form_text(p, "text"))?;
+            let current = project_note(c.cx, &hpc);
+            let base = read_bytes(c.cx, &note_base_file(&hpc))
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_else(|| current.clone());
+            let t = notes::project_replace(&current, &base, &form_text(p, "text"))?;
             platform::output_write(c.cx, &note_file(&hpc), t.as_bytes())?;
         }
         "cancel-ask" => rt.ui.confirm = Some((hpc, payload_str(p, "job").to_string())),
@@ -1224,7 +1256,7 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
                     Ask::Add { host, name } => match c.project.add(&host, &name, c.now) {
                         Ok(id) => {
                             rt.ui.open = Some(id);
-                            local_checks(c, rt);
+                            local_checks(c, rt, true);
                         }
                         Err(e) => rt.ui.message = Some(e),
                     },
@@ -1688,7 +1720,7 @@ impl Plugin for HpcPlugin {
             }
             Event::Hook(h) if h.name == "SessionStart" => {
                 // Local only, and nothing it starts leads to a read.
-                local_checks(&c, &mut rt);
+                local_checks(&c, &mut rt, false);
                 let rows = rows(&c, &mut rt);
                 line = agent::hook_line(&rows, c.now);
             }

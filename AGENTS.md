@@ -10,5 +10,5 @@ A Chimaera workbench plugin (API 0.6, sandboxed: `[access]` none, one tab view, 
 - **Anything placed in a remote command is shell-quoted** (`util::sq`), hosts are validated (`ssh::valid_host`) and passed as one argument after `--`, and job ids are checked (`slurm::valid_job_id`).
 - **Words.** "HPC", never "remote"; plain and short. No real cluster names anywhere: use `alpha`, `gpu-cluster`, `node-12`.
 - **Bounds.** At most 200 rows in a list, the memory state under 64 KiB, the tree under 256 KiB; `view::tests` checks every state against the host's `ui/1` rules.
-- **The view re-seeds a text field when it is drawn again**, the host keeps a form field's typed text across a redraw; notes are still read-only until Edit (calmer), and `invalidate` fires only when what the view shows changed (`Runtime::stamp`). Times are clock times, never ages.
+- **Redraws.** The host keeps a form field's typed text across a redraw; notes are still read-only until Edit (calmer), and `invalidate` fires only when what the view shows changed (`Runtime::stamp`). Times are clock times, never ages.
 - **Checks before a commit:** `cargo +1.99.1 fmt --all --check`, `cargo +1.99.1 clippy --all-targets -- -D warnings`, `cargo +1.99.1 test`, `cargo +1.99.1 build --release --target wasm32-wasip2 --locked`.

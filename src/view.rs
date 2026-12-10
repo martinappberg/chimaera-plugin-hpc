@@ -95,12 +95,13 @@ fn warn(t: &str) -> Value {
     json!({"type": "text", "text": t, "tone": "warn", "size": "small"})
 }
 
-fn button(label: &str, action: &str, payload: Value) -> Value {
-    json!({"type": "button", "label": label, "action": action, "payload": payload})
+/// A button at its own width (a stack would stretch it across the view).
+fn alone(b: Value) -> Value {
+    json!({"type": "row", "children": [b]})
 }
 
-fn badge(t: &str, tone: &str) -> Value {
-    json!({"type": "badge", "text": t, "tone": tone})
+fn button(label: &str, action: &str, payload: Value) -> Value {
+    json!({"type": "button", "label": label, "action": action, "payload": payload})
 }
 
 /// The state words of a row: `connected`, `not connected`, `this project
@@ -145,14 +146,9 @@ pub fn open_id(rows: &[Row], ui: &Ui) -> Option<String> {
 
 fn controls(row: &Row, ui: &Ui) -> Value {
     let p = json!({"hpc": row.id});
+    // The state is in the section's title; the row holds what to do.
     let mut left = Vec::new();
     let mut right = Vec::new();
-    let tone = match state_words(row) {
-        "connected" => "good",
-        "this project runs here" => "accent",
-        _ => "neutral",
-    };
-    left.push(badge(state_words(row), tone));
     if !row.own() {
         match (&row.connecting, row.master) {
             (Some(Connecting::Running), _) => {
@@ -174,8 +170,8 @@ fn controls(row: &Row, ui: &Ui) -> Value {
             );
             right.push(button("Keep", "remove-keep", json!({})));
         } else {
-            right.push(json!({"type": "button", "label": "Remove from this project",
-                "action": "remove-ask", "payload": p, "title": "Its notes stay; nothing on the HPC changes."}));
+            right.push(json!({"type": "button", "label": "Remove",
+                "action": "remove-ask", "payload": p, "title": "Removes it from this project; nothing on the HPC changes."}));
         }
     }
     let mut children = vec![json!({"type": "row", "gap": "small", "children": left})];
@@ -223,6 +219,23 @@ fn connect_help(row: &Row) -> Option<Value> {
     }
 }
 
+/// A note as markdown that keeps its lines: a plain line after an agent's
+/// `- ` line would otherwise join that list item (a lazy continuation).
+pub fn shown_markdown(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_list = false;
+    for line in text.lines() {
+        let item = line.trim_start().starts_with("- ") || line.trim_start().starts_with("* ");
+        if in_list && !item && !line.trim().is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push('\n');
+        in_list = item;
+    }
+    out.trim_end().to_string()
+}
+
 /// One note: read-only with Edit, or a form while it is edited (the host
 /// keeps a field's typed text when the view is drawn again).
 fn note(row: &Row, ui: &Ui, which: &str, label: &str, value: &str, placeholder: &str) -> Value {
@@ -242,13 +255,13 @@ fn note(row: &Row, ui: &Ui, which: &str, label: &str, value: &str, placeholder: 
                 {"type": "textfield", "label": label, "name": "text", "multiline": true,
                  "value": value, "placeholder": placeholder},
             ]},
-            button("Cancel", "edit-cancel", json!({})),
+            alone(button("Cancel", "edit-cancel", json!({}))),
         ]});
     }
     let body = if value.trim().is_empty() {
         quiet(placeholder)
     } else {
-        json!({"type": "markdown", "text": value})
+        json!({"type": "markdown", "text": shown_markdown(value)})
     };
     json!({"type": "stack", "gap": "small", "children": [
         {"type": "row", "align": "between", "children": [
@@ -261,13 +274,9 @@ fn note(row: &Row, ui: &Ui, which: &str, label: &str, value: &str, placeholder: 
 
 fn notes(row: &Row, ui: &Ui, now: u64) -> Vec<Value> {
     let mut about_note = if row.own() {
-        "Shared with every project that uses this cluster: ~/.chimaera/hpc-about.md here"
-            .to_string()
+        "Shared by every project that uses this cluster".to_string()
     } else {
-        format!(
-            "Shared with every project that uses {}: ~/.chimaera/hpc-about.md there",
-            row.name
-        )
+        format!("Shared by every project that uses {}", row.name)
     };
     match row.about.read_ms {
         Some(t) => about_note.push_str(&format!(" · as of {}", row.clock(now, t))),
@@ -309,8 +318,10 @@ fn notes(row: &Row, ui: &Ui, now: u64) -> Vec<Value> {
     out
 }
 
-fn log_button(row: &Row, id: &str, workspace: &str) -> Value {
-    match row.logs.get(id) {
+/// The log of a job, when there is one to show or one can be looked up
+/// now (looking up needs Slurm, so a closed connection offers none).
+fn log_button(row: &Row, id: &str, workspace: &str) -> Option<Value> {
+    Some(match row.logs.get(id) {
         Some(f) if f.path.is_empty() => quiet("no log known"),
         Some(f) if f.guess => json!({"type": "button", "label": "Copy likely log path",
             "action": "copy", "payload": {"text": f.path},
@@ -321,8 +332,9 @@ fn log_button(row: &Row, id: &str, workspace: &str) -> Value {
         }
         Some(f) => json!({"type": "button", "label": "Copy log path", "action": "copy",
             "payload": {"text": f.path}, "title": f.path}),
-        None => button("Log", "log", json!({"hpc": row.id, "job": id})),
-    }
+        None if row.readable() => button("Log", "log", json!({"hpc": row.id, "job": id})),
+        None => return None,
+    })
 }
 
 fn array_tasks(j: &QueueJob) -> Option<u64> {
@@ -330,7 +342,7 @@ fn array_tasks(j: &QueueJob) -> Option<u64> {
 }
 
 fn queue_item(row: &Row, j: &QueueJob, s: &Screen) -> Value {
-    let mut actions = vec![log_button(row, &j.id, &s.workspace)];
+    let mut actions: Vec<Value> = log_button(row, &j.id, &s.workspace).into_iter().collect();
     if row.readable() {
         if s.ui.confirm.as_ref() == Some(&(row.id.clone(), j.id.clone())) {
             let label = match array_tasks(j) {
@@ -359,7 +371,7 @@ fn queue_item(row: &Row, j: &QueueJob, s: &Screen) -> Value {
 fn finished_item(row: &Row, j: &FinishedJob, s: &Screen) -> Value {
     let name = if j.name.is_empty() { "job" } else { &j.name };
     json!({"title": format!("{name} · {}", j.id), "subtitle": finished_line(j),
-        "actions": [log_button(row, &j.id, &s.workspace)]})
+        "actions": log_button(row, &j.id, &s.workspace).into_iter().collect::<Vec<_>>()})
 }
 
 /// How many rows a list of the open HPC shows now.
@@ -450,7 +462,10 @@ fn jobs(row: &Row, s: &Screen) -> Vec<Value> {
 }
 
 fn row_section(row: &Row, s: &Screen, open: bool) -> Value {
-    let mut children = vec![controls(row, &s.ui)];
+    let mut children = Vec::new();
+    if !row.own() {
+        children.push(controls(row, &s.ui));
+    }
     if let Some(help) = connect_help(row) {
         children.push(help);
     }
@@ -504,7 +519,7 @@ fn request_callout(r: &Request, rows: &[Row]) -> Value {
         }
     };
     if !r.why.is_empty() {
-        body = format!("“{}” {body}", r.why);
+        body = format!("“{}” — {body}", r.why);
     }
     json!({"type": "callout", "tone": "accent", "title": title, "text": body, "actions": [
         {"type": "button", "label": "Accept", "action": "accept", "payload": p, "tone": "accent"},
@@ -524,7 +539,7 @@ fn add_form(ui: &Ui) -> Value {
     if let Some(e) = &ui.add_error {
         children.push(json!({"type": "text", "text": e, "tone": "bad", "size": "small"}));
     }
-    children.push(button("Cancel", "add-close", json!({})));
+    children.push(alone(button("Cancel", "add-close", json!({}))));
     json!({"type": "card", "title": "Add an HPC", "children": children})
 }
 
@@ -568,7 +583,7 @@ pub fn screen(s: &Screen) -> Value {
     if s.ui.adding {
         root.push(add_form(&s.ui));
     } else {
-        root.push(button("Add an HPC…", "add-open", json!({})));
+        root.push(alone(button("Add an HPC…", "add-open", json!({}))));
     }
     crate::ui_tree(root)
 }
@@ -723,6 +738,15 @@ mod tests {
         let text = t.to_string();
         assert!(text.contains("Signing in…") && text.contains("connect-stop"));
         check(&t);
+    }
+
+    #[test]
+    fn a_plain_line_after_an_agents_line_stays_its_own() {
+        assert_eq!(
+            shown_markdown("a\n- 2026-12-09: x\nB"),
+            "a\n- 2026-12-09: x\n\nB"
+        );
+        assert_eq!(shown_markdown("- x\n- y"), "- x\n- y");
     }
 
     #[test]
