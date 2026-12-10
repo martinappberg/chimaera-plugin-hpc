@@ -1,6 +1,6 @@
 [package]
 name = "chimaera-plugin-hpc"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/martinappberg/chimaera-plugin-hpc"

@@ -31,7 +31,7 @@ pub const PENDING_MAX: usize = 3 * HPCS_MAX + 8;
 /// Jobs this plugin has started and not yet heard back from.
 pub const FLIGHTS_MAX: usize = 4;
 /// Log paths kept, across every HPC.
-pub const LOGS_MAX: usize = 50;
+pub const LOGS_MAX: usize = 12;
 /// Finished jobs one HPC keeps as seen one by one; past it the oldest
 /// fold into [`Seen::until`].
 pub const SEEN_MAX: usize = 1000;
@@ -274,9 +274,6 @@ pub fn no_slurm(exit: Option<i32>, error: &str) -> bool {
 /// An HPC's last Slurm answer (`output:slurm/<id>.json`).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Jobs {
-    /// Where each listed job logs, as squeue said (`logs::SQUEUE_LOGS`).
-    #[serde(default)]
-    pub wheres: BTreeMap<String, crate::logs::Where>,
     /// When the queue was last read (ms).
     #[serde(default)]
     pub queue_ms: Option<u64>,
@@ -654,6 +651,9 @@ pub struct Runtime {
     pub stamp: String,
     #[serde(default)]
     pub seq: u64,
+    /// Randomness kept for markers, drawn once from the host.
+    #[serde(default)]
+    pub key: u64,
     /// When the view was last drawn (reads happen only while it is shown).
     #[serde(default)]
     pub shown_ms: u64,
@@ -673,14 +673,21 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Whether this draw is a person opening the view: not the redraw this
+    /// Whether this draw is a person opening the view: a window's draw
+    /// (it says its width; a draw without one, such as the API's, is no
+    /// one looking), not the first since this plugin started (windows the
+    /// daemon restores draw then, with no one there), not the redraw this
     /// plugin asked for a moment ago, and not the same window changing
     /// width (`narrow`/`wide`).
     pub fn opened_afresh(&mut self, now: u64, width: &str) -> bool {
+        if width.is_empty() {
+            return false;
+        }
+        let first = self.width.is_empty();
         let redraw = now.saturating_sub(self.invalidated_ms) < REDRAW_MS;
-        let resized = !self.width.is_empty() && self.width != width;
+        let resized = !first && self.width != width;
         self.width = width.to_string();
-        !redraw && !resized
+        !first && !redraw && !resized
     }
 
     pub fn live(&mut self, hpc: &str) -> &mut Live {
@@ -778,9 +785,26 @@ impl Runtime {
             .collect()
     }
 
+    /// What runs before `hpc` is forgotten: the connection this plugin
+    /// opened is closed (with `ControlPersist=yes` it would otherwise stay
+    /// for good); one opened elsewhere is left as it is.
+    pub fn before_removing(&mut self, hpc: &str) -> Option<Step> {
+        (self.live(hpc).master() == Some(Master::Own)).then(|| Step::Disconnect {
+            hpc: hpc.to_string(),
+        })
+    }
+
+    /// A script's marker seed: not guessable from the time, so nothing a
+    /// job prints can pose as the plugin's markers. The host's randomness
+    /// each time, mixed with a key kept from the first.
     pub fn marker_seed(&mut self, now: u64) -> u64 {
+        use std::hash::BuildHasher;
         self.seq += 1;
-        now.wrapping_mul(1_000_003).wrapping_add(self.seq)
+        let fresh = std::collections::hash_map::RandomState::new();
+        if self.key == 0 {
+            self.key = fresh.hash_one(now) | 1;
+        }
+        fresh.hash_one((self.key, now, self.seq))
     }
 }
 
@@ -1101,7 +1125,24 @@ mod tests {
         }
         assert_eq!(rt.logs.len(), LOGS_MAX);
         assert!(!rt.logs.contains_key("a/0"), "the oldest went first");
-        assert!(rt.logs_of("b").contains_key("59"));
+        assert!(rt.logs_of("b").contains_key(&(LOGS_MAX + 9).to_string()));
+        // The worst case (both paths at their longest) leaves the 64 KiB
+        // state room for the rest.
+        let long = format!("/{}", "p".repeat(1023));
+        for i in 0..LOGS_MAX {
+            rt.found_log(
+                "a",
+                &format!("{}", 1_000_000 + 2 * i),
+                Found {
+                    path: long.clone(),
+                    err: long.clone(),
+                    task: "4800_2".into(),
+                    guess: false,
+                    at: 1_000_000,
+                },
+            );
+        }
+        assert!(serde_json::to_string(&rt).unwrap().len() < 32 << 10);
         assert!(rt
             .logs_of("a")
             .keys()
@@ -1206,9 +1247,34 @@ mod tests {
     }
 
     #[test]
+    fn markers_are_not_guessable_from_the_time() {
+        let (mut a, mut b) = (Runtime::default(), Runtime::default());
+        let (x, y) = (a.marker_seed(5), b.marker_seed(5));
+        assert_ne!(x, y);
+        assert_ne!(x, 5u64.wrapping_mul(1_000_003).wrapping_add(1));
+        assert_ne!(a.marker_seed(5), x);
+        assert_ne!(a.key, 0);
+    }
+
+    #[test]
+    fn removing_an_hpc_closes_only_the_connection_this_plugin_opened() {
+        let mut rt = Runtime::default();
+        rt.live("a").saw(Master::Own, true, 1);
+        rt.live("b").saw(Master::User, true, 1);
+        assert!(matches!(rt.before_removing("a"), Some(Step::Disconnect { hpc }) if hpc == "a"));
+        assert!(rt.before_removing("b").is_none());
+        assert!(rt.before_removing("c").is_none());
+    }
+
+    #[test]
     fn a_person_opening_the_view_is_told_from_a_redraw() {
         let mut rt = Runtime::default();
-        assert!(rt.opened_afresh(100_000, "wide"), "the first draw");
+        assert!(!rt.opened_afresh(90_000, ""), "a draw with no window");
+        assert!(
+            !rt.opened_afresh(100_000, "wide"),
+            "the first draw since the plugin started: maybe a restored window"
+        );
+        assert!(rt.opened_afresh(150_000, "wide"), "opened again");
         assert!(
             !rt.opened_afresh(100_500, "narrow"),
             "the same window, narrower"

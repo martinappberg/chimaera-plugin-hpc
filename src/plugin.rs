@@ -14,6 +14,7 @@ use chimaera_plugin_api::serde_json::{self, json, Value};
 use chimaera_plugin_api::{host, platform, Context, Event, Level, Plugin, ToolDef, ToolResult};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 use crate::agent;
 use crate::logs::{self, Tail, Tails};
@@ -73,6 +74,14 @@ fn note_base_file(id: &str) -> String {
 }
 fn jobs_file(id: &str) -> String {
     format!("slurm/{id}.json")
+}
+/// Where each listed job logs, as squeue said (`logs::SQUEUE_LOGS`): its
+/// own file, read only to find a log, never to draw.
+fn wheres_file(id: &str) -> String {
+    format!("wheres/{id}.json")
+}
+fn wheres(cx: &Context, id: &str) -> BTreeMap<String, logs::Where> {
+    read_json(cx, &wheres_file(id))
 }
 fn tails_file(id: &str) -> String {
     format!("logs/{id}.json")
@@ -392,8 +401,8 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
                 }
                 _ => {
                     let (dir, array) = job_dir(c.cx, hpc, job);
-                    let j = jobs(c.cx, hpc);
-                    logs::log_script(marker, job, &dir, array, logs::remembered(&j.wheres, job))
+                    let w = wheres(c.cx, hpc);
+                    logs::log_script(marker, job, &dir, array, logs::remembered(&w, job))
                 }
             };
             let label = format!("Reading the log of job {job}");
@@ -652,6 +661,10 @@ fn digest(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: Outcome) {
                 }
             }
         }
+        // Closed as it was removed: nothing left to note.
+        Step::Disconnect { .. } if c.host_of(&hpc).is_err() => {
+            rt.hpcs.remove(&hpc);
+        }
         Step::Disconnect { .. } => {
             if ok || ssh::classify_check(o.exit, &o.stderr) == Check::Gone {
                 rt.live(&hpc).saw(Master::Own, false, now);
@@ -741,6 +754,11 @@ fn digest(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: Outcome) {
                 }
             };
             let mut files = files.unwrap_or_default();
+            let theirs = logs::not_mine(&o.stdout, &f.marker);
+            let problem = problem.or_else(|| {
+                (theirs && files.is_empty())
+                    .then(|| format!("Job {job} is not one of your jobs here."))
+            });
             let problem = problem.or_else(|| {
                 files.is_empty().then(|| {
                     format!(
@@ -866,7 +884,8 @@ fn digest_read(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: &Outcome, hpc: &str
     if saw_squeue {
         // Where jobs log, kept while they are listed: once Slurm forgets a
         // job, this is the only place its own --output is known.
-        j.wheres.extend(wheres);
+        let mut kept = self::wheres(cx, hpc);
+        kept.extend(wheres);
         let listed: Vec<String> = j
             .queue
             .iter()
@@ -874,7 +893,8 @@ fn digest_read(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: &Outcome, hpc: &str
             .chain(j.finished.iter().map(|f| f.id.clone()))
             .collect();
         let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
-        logs::bound_wheres(&mut j.wheres, &listed);
+        logs::bound_wheres(&mut kept, &listed);
+        write_json(cx, &wheres_file(hpc), &kept);
     }
     if saw_squeue || (no_squeue && known == Kind::Slurm) {
         save_jobs(cx, hpc, &j);
@@ -1022,6 +1042,19 @@ fn log_busy(rt: &Runtime, hpc: &str) -> bool {
         _ => false,
     };
     rt.flights.iter().any(|f| mine(&f.step)) || rt.pending.iter().any(mine)
+}
+
+/// Whether `job` is one this plugin listed for this account on `hpc`.
+fn mine_here(cx: &Context, hpc: &str, job: &str) -> bool {
+    let j = jobs(cx, hpc);
+    let w = wheres(cx, hpc);
+    let ids = j
+        .queue
+        .iter()
+        .map(|q| q.id.as_str())
+        .chain(j.finished.iter().map(|f| f.id.as_str()))
+        .chain(w.keys().map(String::as_str));
+    logs::mine(job, ids)
 }
 
 /// Find and read a job's log now (a person waits for it): a job of its
@@ -1190,7 +1223,7 @@ fn render_view(c: &mut Ctx, rt: &mut Runtime) -> Value {
     // The finished jobs drawn as new now, seen once the view is next opened.
     for row in &s.rows {
         let mut j = row.jobs.clone();
-        if j.set_drawn(view::drawn_new(row, &s.workspace)) {
+        if j.set_drawn(view::drawn_new(row, &s.workspace, &tree)) {
             save_jobs(c.cx, &row.id, &j);
         }
     }
@@ -1269,6 +1302,11 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
         "remove-keep" => rt.ui.confirm_remove = None,
         "remove" => {
             rt.ui.confirm_remove = None;
+            // Its own connection closes first (started now: the queue is
+            // forgotten with the HPC).
+            if let Some(step) = rt.before_removing(&hpc) {
+                let _ = start(c, rt, step, false, "user");
+            }
             if c.project.remove(&hpc) {
                 save_project(c.cx, &c.project);
                 rt.hpcs.remove(&hpc);
@@ -1366,6 +1404,10 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
             if !slurm::valid_job_id(&job) {
                 return Err(format!("{job} is not a Slurm job id"));
             }
+            if !mine_here(c.cx, &hpc, &job) {
+                rt.ui.message = Some(format!("Job {job} is not one of your jobs here."));
+                return Ok(());
+            }
             // One open log a card: this one replaces any other.
             rt.ui.logs_open.insert(hpc.clone(), job.clone());
             read_log(c, rt, Step::Log { hpc, job });
@@ -1374,6 +1416,10 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
             let job = payload_str(p, "job").to_string();
             if !slurm::valid_job_id(&job) {
                 return Err(format!("{job} is not a Slurm job id"));
+            }
+            if !mine_here(c.cx, &hpc, &job) {
+                rt.ui.message = Some(format!("Job {job} is not one of your jobs here."));
+                return Ok(());
             }
             rt.ui.logs_open.insert(hpc.clone(), job.clone());
             // Where it is, once Slurm said so, needs no asking again.
@@ -1651,7 +1697,7 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
             // One job: its log's end, read now (with the queue when due).
             let asked = args.get("job").and_then(Value::as_str).map(str::trim);
             if let Some(job) = asked {
-                if row.readable() {
+                if row.readable() && mine_here(c.cx, &row.id, job) {
                     let mut steps = Vec::new();
                     if live.read_due(c.now) {
                         steps.push(read.clone());

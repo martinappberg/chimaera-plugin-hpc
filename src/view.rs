@@ -595,17 +595,11 @@ const LOG_LINES_SHOWN: usize = 30;
 /// file's name is what tells logs apart). The full path is Copy path's tip.
 const LOG_PATH_MAX: usize = 48;
 
-/// A fence no line of `text` can close: longer than its longest run of
-/// backticks.
+/// `text` in a fenced block: its runs of backticks are broken up
+/// ([`logs::unfenced`]), so a short fence always holds and never grows
+/// with what the log holds.
 fn fenced(text: &str) -> String {
-    let mut longest = 0;
-    let mut run = 0;
-    for ch in text.chars() {
-        run = if ch == '`' { run + 1 } else { 0 };
-        longest = longest.max(run);
-    }
-    let fence = "`".repeat((longest + 1).max(3));
-    format!("{fence}text\n{text}\n{fence}")
+    format!("```text\n{}\n```", logs::unfenced(text))
 }
 
 /// `…` and the end of `text`, at most `max` characters.
@@ -625,6 +619,21 @@ fn short_start(text: &str, max: usize) -> String {
 /// earlier ones behind one closed line), or plainly why there are none. `budget`: bytes of log
 /// text this block may draw (the tree's cap is shared by every card).
 fn log_block(row: &Row, s: &Screen, job: &str, budget: usize) -> Value {
+    // What the block costs is its JSON (escapes, fences, ids), not the
+    // log's bytes: drawn again with less text until it fits.
+    let mut share = budget;
+    loop {
+        let block = log_block_with(row, s, job, share);
+        let cost = block.to_string().len();
+        if cost <= budget || share < 256 {
+            return block;
+        }
+        share = (share as u64 * budget as u64 * 9 / 10 / cost as u64) as usize;
+    }
+}
+
+/// [`log_block`] drawing at most `budget` bytes of each file's text.
+fn log_block_with(row: &Row, s: &Screen, job: &str, budget: usize) -> Value {
     let found = row.logs.get(job).filter(|f| !f.path.is_empty());
     let tail = row.tails.get(job);
     let p = json!({"hpc": row.id, "job": job});
@@ -656,7 +665,8 @@ fn log_block(row: &Row, s: &Screen, job: &str, budget: usize) -> Value {
         let there = tail
             .and_then(|t| t.files.first())
             .is_some_and(|t| matches!(t.what, What::Text | What::Empty));
-        if row.own() && there && inside(&f.path, &s.workspace) {
+        let plain = !f.path.split('/').any(|c| c == ".." || c == ".");
+        if row.own() && there && plain && inside(&f.path, &s.workspace) {
             let rel = f.path[s.workspace.trim_end_matches('/').len()..].trim_start_matches('/');
             head.push(
                 json!({"type": "button", "label": "Open file", "action": "open-file",
@@ -851,11 +861,54 @@ fn fresh<'a>(
     }
 }
 
-/// The ids of the finished jobs a card draws as new (the glue keeps them:
-/// they are seen once the view is next opened).
-pub fn drawn_new(row: &Row, workspace: &str) -> Vec<String> {
+/// The ids of the finished jobs `tree` draws as new on a person's screen
+/// (the glue keeps them: they are seen once the view is next opened): only
+/// rows on the first page of a list in a card drawn open, outside any
+/// section drawn closed. A job paged out, or in a card or a section that
+/// starts closed, may never have been looked at.
+pub fn drawn_new(row: &Row, workspace: &str, tree: &Value) -> Vec<String> {
     let [(_, f), _] = split(row, workspace);
-    fresh(row, f).0.iter().map(|j| j.id.clone()).collect()
+    let new = fresh(row, f).0;
+    let mut shown = std::collections::BTreeSet::new();
+    let id = format!("hpc-{}", row.id);
+    let mut card = None;
+    walk_ref(&tree["root"], &mut |v| {
+        if v["type"] == "card" && v["id"] == id.as_str() {
+            card = Some(v.clone());
+        }
+    });
+    fn open_items(v: &Value, shown: &mut std::collections::BTreeSet<String>) {
+        if v["collapsed"] == true {
+            return;
+        }
+        if v["type"] == "list" {
+            for i in v["items"].as_array().into_iter().flatten() {
+                if let Some(m) = i["meta"].as_str() {
+                    shown.insert(m.to_string());
+                }
+            }
+        }
+        for c in v["children"].as_array().into_iter().flatten() {
+            open_items(c, shown);
+        }
+    }
+    if let Some(card) = &card {
+        open_items(card, &mut shown);
+    }
+    new.iter()
+        .filter(|j| shown.contains(&j.id))
+        .map(|j| j.id.clone())
+        .collect()
+}
+
+/// Every node of `v`, depth first.
+fn walk_ref(v: &Value, f: &mut impl FnMut(&Value)) {
+    f(v);
+    for key in ["children", "items"] {
+        for c in v[key].as_array().into_iter().flatten() {
+            walk_ref(c, f);
+        }
+    }
 }
 
 fn finished_item(row: &Row, j: &FinishedJob) -> Value {
@@ -1235,6 +1288,19 @@ mod tests {
 
     const NOW: u64 = 1_796_821_200_000; // 2026-12-09T13:00:00Z
 
+    fn walk_mut(v: &mut Value, f: &mut dyn FnMut(&mut Value)) {
+        f(v);
+        if let Some(map) = v.as_object_mut() {
+            for (_, child) in map.iter_mut() {
+                walk_mut(child, f);
+            }
+        } else if let Some(list) = v.as_array_mut() {
+            for child in list.iter_mut() {
+                walk_mut(child, f);
+            }
+        }
+    }
+
     fn walk(v: &Value, f: &mut dyn FnMut(&Value)) {
         f(v);
         if let Some(map) = v.as_object() {
@@ -1346,8 +1412,8 @@ mod tests {
         let s = card.to_string();
         assert!(s.contains(r#""label":"Hide log""#) && s.contains(r#""label":"Open file""#));
         assert!(
-            s.contains("`````text\\nstart"),
-            "a fence the log can't close"
+            s.contains("```text\\nstart\\n``\u{200b}``") && !s.contains("````"),
+            "a fence the log can't close, and that never grows"
         );
         assert!(s.contains("The last 3 lines of 5.0 MB"));
         assert!(s.contains("Output") && s.contains("Errors"));
@@ -1836,7 +1902,26 @@ mod tests {
             }),
             finished,
         );
-        assert_eq!(drawn_new(&r, "/home/u/proj"), ["7", "6"]);
+        let tree = screen(&screen_with(vec![r.clone()], Ui::default()));
+        assert_eq!(drawn_new(&r, "/home/u/proj", &tree), ["7", "6"]);
+        // A card drawn closed, or a job paged out of the first page, was
+        // not drawn for anyone to see.
+        let mut closed = tree.clone();
+        walk_mut(&mut closed["root"], &mut |v| {
+            if v["type"] == "card" {
+                v["collapsed"] = json!(true);
+            }
+        });
+        assert!(drawn_new(&r, "/home/u/proj", &closed).is_empty());
+        let mut paged = tree.clone();
+        walk_mut(&mut paged["root"], &mut |v| {
+            if v["type"] == "list" {
+                if let Some(items) = v["items"].as_array_mut() {
+                    items.retain(|i| i["meta"] != "6");
+                }
+            }
+        });
+        assert_eq!(drawn_new(&r, "/home/u/proj", &paged), ["7"]);
     }
 
     #[test]
@@ -2253,6 +2338,47 @@ mod tests {
                     assert_eq!(seen, total, "{list}");
                 }
             }
+        }
+        // Every card with a log open, both files full of what JSON escapes
+        // and of backticks: the view is still drawn.
+        let nasty: String = (0..100)
+            .map(|_| "\"\\`\u{1}".repeat(500))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let file = |p: &str| crate::logs::TailFile {
+            path: p.into(),
+            what: What::Text,
+            text: nasty.clone(),
+            size: 5_000_000,
+            cut: true,
+        };
+        for n in [1, 2, 16] {
+            let rows: Vec<Row> = (0..n)
+                .map(|i| {
+                    let mut r = heavy(i);
+                    r.log_open = Some("0".into());
+                    r.logs.insert(
+                        "0".into(),
+                        Found {
+                            path: "/home/u/proj/a.out".into(),
+                            err: "/home/u/proj/a.err".into(),
+                            ..Found::default()
+                        },
+                    );
+                    r.tails.insert(
+                        "0".into(),
+                        crate::logs::Tail {
+                            at: 1,
+                            files: vec![file("/home/u/proj/a.out"), file("/home/u/proj/a.err")],
+                            problem: None,
+                        },
+                    );
+                    r
+                })
+                .collect();
+            let t = screen(&screen_with(rows, Ui::default()));
+            check(&t);
+            assert!(t.to_string().contains("log-0"), "the log is drawn");
         }
         let rows: Vec<Row> = (0..2).map(heavy).collect();
         let t = screen(&screen_with(rows, Ui::default()));

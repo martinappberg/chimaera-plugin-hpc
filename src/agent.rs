@@ -384,7 +384,7 @@ pub fn job_text(row: &Row, id: &str, now: u64, today: &str) -> String {
         return out.trim_end().to_string();
     }
     format!(
-        "Job {id} is not among the user's jobs on {} that are running, waiting or finished in the last two days{age}.",
+        "Job {id} is not one of your jobs here: not among the user's jobs on {} that are running, waiting or finished in the last two days{age}. Its log is read only for the user's own jobs.",
         row.name
     )
 }
@@ -506,7 +506,7 @@ mod tests {
         let one = job_text(&r, "8", 120_000, "2026-12-09");
         assert!(one.contains("State: TIMEOUT · exit 0:0"));
         assert!(one.contains("Used 2 of 4 GB"));
-        assert!(job_text(&r, "99", 0, "x").contains("is not among"));
+        assert!(job_text(&r, "99", 0, "x").contains("is not one of your jobs here"));
         let none = Row {
             jobs: Jobs::default(),
             ..r

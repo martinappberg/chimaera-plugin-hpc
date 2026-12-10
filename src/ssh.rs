@@ -400,13 +400,22 @@ pub fn marker(seed: u64) -> String {
 }
 
 /// Where Slurm is not on the PATH a plain `sh` gets, the PATH of a login
-/// shell is borrowed (bash's, else `/etc/profile` sourced in a subshell),
-/// never sourced in the script's own shell. Starts every script that runs
-/// Slurm's programs.
-pub const PATH_PRELUDE: &str = "command -v squeue >/dev/null 2>&1 || { \
-     P=$(bash -lc \"printf \\\"\\\\n%s\\\" \\\"\\$PATH\\\"\" </dev/null 2>/dev/null | tail -n 1); \
-     [ -n \"$P\" ] || P=$( ( . /etc/profile >/dev/null 2>&1; printf %s \"$PATH\" ) </dev/null 2>/dev/null ); \
-     [ -n \"$P\" ] && PATH=\"$P\"; };";
+/// shell is borrowed: bash's, else `/etc/profile` sourced in a subshell —
+/// never in the script's own shell (a profile written for bash ends a POSIX
+/// `sh` at its first bash-only line). Only when squeue is not already
+/// found; the PATH is the line before a sentinel (a profile's own output
+/// or an exit trap's line around it is not taken), is adopted only when
+/// squeue is found on it, and is appended, so the script's own programs
+/// stay. Starts every script that runs Slurm's programs, once each; uses
+/// [`crate::logs::guard`]'s `$T`. One line, no single quotes.
+pub const PATH_PRELUDE: &str = concat!(
+    r#"command -v squeue >/dev/null 2>&1 || { "#,
+    r#"P=$($T bash -lc "printf \"\\n%s\\n@@path@@\\n\" \"\$PATH\"" </dev/null 2>/dev/null | awk "/^@@path@@\$/ { print p; exit } { p = \$0 }"); "#,
+    r#"if [ -z "$P" ] || ! ( PATH="$P"; command -v squeue >/dev/null 2>&1 ); then "#,
+    r#"P=$( ( . /etc/profile >/dev/null 2>&1; printf "\n%s\n@@path@@\n" "$PATH" ) </dev/null 2>/dev/null | awk "/^@@path@@\$/ { print p; exit } { p = \$0 }"); "#,
+    r#"( PATH="$P"; command -v squeue >/dev/null 2>&1 ) || P=; fi; "#,
+    r#"[ -n "$P" ] && PATH="$PATH:$P"; };"#,
+);
 
 /// The batched read of an HPC: the shared note with its POSIX `cksum`, the
 /// HPC's clock offset, whether Slurm is there, the user's queue and the
@@ -420,14 +429,16 @@ pub const PATH_PRELUDE: &str = "command -v squeue >/dev/null 2>&1 || { \
 /// kept. One line, no single quotes. Sent on stdin to [`READ_COMMAND`].
 pub fn read_script(marker: &str) -> String {
     format!(
-        "{PATH_PRELUDE} M=\"{marker}\"; echo \"$M begin $(date +%z)\"; f=\"$HOME/.chimaera/hpc-about.md\"; \
+        "{g}{PATH_PRELUDE} M=\"{marker}\"; echo \"$M begin $(date +%z)\"; f=\"$HOME/.chimaera/hpc-about.md\"; \
          if [ -f \"$f\" ]; then set -- $(cksum < \"$f\"); echo \"$M about $1:$2\"; head -c 65537 \"$f\"; echo; \
          else echo \"$M about none\"; fi; \
          if command -v squeue >/dev/null 2>&1; then u=\"${{USER:-$(id -un)}}\"; \
-         echo \"$M squeue\"; squeue -h -u \"$u\" -o \"{q}\" </dev/null 2>&1 | head -n 5000; \
-         echo \"$M wheres\"; squeue -h -u \"$u\" -O \"{w}\" </dev/null 2>/dev/null | head -n 2000; \
-         echo \"$M sacct\"; sacct -n -P -u \"$u\" -S now-2days -E now -o {a} </dev/null 2>&1 | tail -n 20000; \
-         else echo \"$M noslurm\"; fi; echo \"$M end\"\n",
+         echo \"$M squeue\"; $T squeue -h -u \"$u\" -o \"{q}\" </dev/null 2>&1 | head -n 5000; \
+         echo \"$M wheres\"; $T squeue -h -u \"$u\" -O \"{w}\" </dev/null 2>/dev/null | head -n 2000; \
+         echo \"$M sacct\"; $T sacct -n -P -u \"$u\" -S now-2days -E now -o {a} </dev/null 2>&1 | tail -n 20000; \
+         else echo \"$M noslurm\"; fi; {u}echo \"$M end\"\n",
+        g = crate::logs::guard(30, 85),
+        u = crate::logs::UNGUARD,
         q = crate::slurm::SQUEUE_FORMAT,
         w = crate::logs::SQUEUE_LOGS,
         a = crate::slurm::SACCT_FIELDS,
@@ -707,13 +718,66 @@ mod tests {
         assert!(read.ends_with('\n') && !read.contains('\''));
         assert!(read.contains("-S now-2days"));
         assert!(read.contains("tail -n 20000"));
-        assert!(read.starts_with("command -v squeue >/dev/null 2>&1 || {"));
+        assert!(read.starts_with("T=; W=; "));
+        assert!(read.contains("command -v squeue >/dev/null 2>&1 || {"));
         assert!(!read.contains("&& . /etc/profile"));
         let write = write_script(&m, "3015617425:6");
         assert!(!write.contains('\n') && !write.contains('\''));
         assert!(write.contains("E=\"3015617425:6\""));
         let w = wrap(&write);
         assert!(w.starts_with("sh -c '") && w.ends_with('\''));
+    }
+
+    #[test]
+    fn a_login_shells_path_is_added_only_when_it_finds_squeue() {
+        use std::os::unix::fs::PermissionsExt;
+        let n = std::process::id();
+        let base = std::env::temp_dir().join(format!("hpc-prelude-{n}"));
+        let (bin, slurm) = (base.join("bin"), base.join("slurm"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&slurm).unwrap();
+        let exe = |p: std::path::PathBuf, body: &str| {
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        exe(slurm.join("squeue"), "#!/bin/sh\necho squeue-ran\n");
+        // A login profile that talks, prints a PATH holding a newline, and
+        // has an exit trap that prints a line after everything.
+        let run = |login_path: &str| {
+            exe(
+                bin.join("bash"),
+                &format!(
+                    "#!/bin/sh\ntrap 'echo bye from the trap' EXIT\nprintf 'Welcome, no newline'\nPATH='{login_path}'\neval \"$2\"\n"
+                ),
+            );
+            let script = format!(
+                "{} command -v squeue; command -v tail >/dev/null && echo tail-ok\n",
+                PATH_PRELUDE.replace("$T ", "")
+            );
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let found = run(&format!("{}", slurm.display()));
+        assert!(
+            found.contains(&format!("{}/squeue", slurm.display())),
+            "{found}"
+        );
+        assert!(
+            found.contains("tail-ok"),
+            "the script's own PATH stays: {found}"
+        );
+        // A PATH where squeue is not: nothing is adopted.
+        let none = run("/nowhere\nalso");
+        assert!(
+            !none.contains("squeue") && none.contains("tail-ok"),
+            "{none}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
