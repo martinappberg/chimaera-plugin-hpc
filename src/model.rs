@@ -488,13 +488,6 @@ pub struct Ui {
     /// The last thing worth saying (an action's outcome).
     #[serde(default)]
     pub message: Option<String>,
-    /// The HPC whose notes and jobs are shown (one at a time, so the view
-    /// stays small); None: the default one.
-    #[serde(default)]
-    pub open: Option<String>,
-    /// Extra pages of jobs shown for the open HPC.
-    #[serde(default)]
-    pub more: u32,
     /// A note being edited: (hpc, `about` or `project`, since when). Notes
     /// are read-only until Edit, so a glance never meets an open field.
     #[serde(default)]

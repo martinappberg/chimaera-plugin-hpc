@@ -2,10 +2,22 @@
 //! on anything). Pure: the glue gathers a [`Screen`] and this draws it, so
 //! the tree's shape and limits are tested natively.
 //!
-//! Its budget: one HPC is open at a time (its notes and jobs); the others
-//! show only their state and controls. Lists start at [`PAGE`] rows and grow
-//! by a page on "Show more", up to the host's 200. So any number of busy
-//! HPCs stays far under the host's 256 KiB and 5,000 nodes.
+//! One card per HPC: its name, kind and state in the head, its two notes
+//! and its Slurm jobs inside. Every card carries its content (the app opens
+//! and closes cards itself), so the budget is by rows and by note bytes:
+//!
+//! - a note shows its first [`NOTE_LINES`] lines (at most [`NOTE_HEAD`]
+//!   bytes) and the rest behind a quiet "N more lines"; all notes of the
+//!   view share [`NOTES_SHOWN`] bytes, past which the rest is in Edit;
+//! - running and waiting jobs show [`QUEUE_FIRST`] rows, finished ones
+//!   [`FINISHED_FIRST`], the user's other jobs [`OTHER_FIRST`], the rest a
+//!   page of [`PAGE`] at a time through the `jobs` query; when all lists
+//!   together would pass [`ROWS_SHOWN`], each starts at a few rows;
+//! - with more than [`OPEN_MOST`] HPCs, only the one this project runs on
+//!   and connected ones with jobs start open.
+//!
+//! Any number of busy HPCs stays far under the host's 256 KiB and 5,000
+//! nodes.
 //!
 //! Times are clock times ("as of 2:20 pm"), never ages: an open view is
 //! not redrawn just because time passed.
@@ -20,10 +32,35 @@ use crate::slurm::{finished_line, inside, status_line, FinishedJob, QueueJob};
 use crate::ssh::Master;
 use crate::util::{clock, stamp};
 
-/// Rows a list shows at first, and per "Show more".
-pub const PAGE: usize = 50;
-/// The host's limit for one list.
-const ROWS_MAX: usize = 200;
+/// Rows a "Show more" adds.
+pub const PAGE: usize = 25;
+/// Running and waiting jobs a card shows at first.
+pub const QUEUE_FIRST: usize = 10;
+/// Finished jobs a card shows at first.
+pub const FINISHED_FIRST: usize = 5;
+/// The user's other jobs shown at first, once that line is opened.
+pub const OTHER_FIRST: usize = 10;
+/// Rows all lists of the view show together before each starts smaller.
+pub const ROWS_SHOWN: usize = 200;
+/// Each list's first rows when many share the budget.
+const ROWS_LEAST: (usize, usize, usize) = (3, 2, 3);
+/// Lines a note shows before "N more lines".
+pub const NOTE_LINES: usize = 10;
+/// Bytes a note shows before "N more lines" (a long line is cut at a word).
+pub const NOTE_HEAD: usize = 600;
+/// Bytes all notes of the view carry together (Edit shows a note whole).
+pub const NOTES_SHOWN: usize = 64 << 10;
+/// The fewest bytes a note carries when many share the budget.
+const NOTE_LEAST: usize = 2 << 10;
+/// HPCs that all start open; past this only the busy ones do.
+pub const OPEN_MOST: usize = 3;
+/// Characters of an HPC's name before it ends in "…".
+const NAME_MAX: usize = 40;
+/// Characters of a job's name before it ends in "…" (its id stays on the
+/// same line in a narrow pane).
+const JOB_NAME_MAX: usize = 32;
+/// Characters of a job's status line before it ends in "…".
+const LINE_MAX: usize = 240;
 
 /// One HPC as the view draws it.
 #[derive(Clone, Debug, Default)]
@@ -72,6 +109,18 @@ impl Row {
     pub fn clock(&self, now: u64, then: u64) -> String {
         clock(now, then, self.about.offset_min)
     }
+
+    fn slurm(&self) -> bool {
+        self.own() || self.kind == Kind::Slurm
+    }
+
+    /// Nothing is known of it yet: no note, no jobs, no connection.
+    fn blank(&self) -> bool {
+        self.about.shown().trim().is_empty()
+            && self.project.trim().is_empty()
+            && self.jobs.queue_ms.is_none()
+            && self.jobs.finished.is_empty()
+    }
 }
 
 pub struct Screen {
@@ -83,29 +132,21 @@ pub struct Screen {
     pub busy: bool,
 }
 
-fn text(t: &str) -> Value {
-    json!({"type": "text", "text": t})
-}
-
 fn quiet(t: &str) -> Value {
     json!({"type": "text", "text": t, "size": "small", "tone": "neutral"})
 }
 
-fn warn(t: &str) -> Value {
-    json!({"type": "text", "text": t, "tone": "warn", "size": "small"})
+/// A problem: one quiet line where it happened, never a banner.
+fn trouble(t: &str) -> Value {
+    json!({"type": "text", "text": t, "size": "small", "tone": "warn"})
 }
 
-/// A button at its own width (a stack would stretch it across the view).
-fn alone(b: Value) -> Value {
-    json!({"type": "row", "children": [b]})
+fn small(label: &str, action: &str, payload: Value) -> Value {
+    json!({"type": "button", "label": label, "action": action, "payload": payload, "size": "small"})
 }
 
-fn button(label: &str, action: &str, payload: Value) -> Value {
-    json!({"type": "button", "label": label, "action": action, "payload": payload})
-}
-
-/// The state words of a row: `connected`, `not connected`, `this project
-/// runs here`.
+/// The state words of a row: `connected`, `not connected`, `signing in`,
+/// `this project runs here`.
 pub fn state_words(row: &Row) -> &'static str {
     if row.own() {
         "this project runs here"
@@ -120,200 +161,369 @@ pub fn state_words(row: &Row) -> &'static str {
     }
 }
 
-fn title(row: &Row) -> String {
-    let mut parts = vec![row.name.clone()];
-    if !row.kind.words().is_empty() {
-        parts.push(row.kind.words().to_string());
+/// The project's jobs (its folder, on the HPC it runs on) and the user's
+/// others there. Elsewhere every job is the project's: nothing tells.
+fn split<'a>(row: &'a Row, workspace: &str) -> [(Vec<&'a QueueJob>, Vec<&'a FinishedJob>); 2] {
+    let mine = |dir: &str| !row.own() || inside(dir, workspace);
+    let (q_here, q_other) = row.jobs.queue.iter().partition(|q| mine(&q.workdir));
+    let (f_here, f_other) = row.jobs.finished.iter().partition(|f| mine(&f.workdir));
+    [(q_here, f_here), (q_other, f_other)]
+}
+
+fn running(j: &QueueJob) -> bool {
+    match &j.array {
+        Some(a) => a.running > 0,
+        None => j.state == "RUNNING" || j.state == "COMPLETING",
     }
-    parts.push(state_words(row).to_string());
+}
+
+fn waiting(j: &QueueJob) -> bool {
+    match &j.array {
+        Some(a) => a.running == 0 && a.waiting > 0,
+        None => j.state == "PENDING",
+    }
+}
+
+/// "2 running · 1 waiting"; empty when there are none.
+fn counts(queue: &[&QueueJob], finished: usize) -> String {
+    let r = queue.iter().filter(|j| running(j)).count();
+    let w = queue.iter().filter(|j| waiting(j)).count();
+    let other = queue.len() - r - w;
+    let mut parts = Vec::new();
+    if r > 0 {
+        parts.push(format!("{r} running"));
+    }
+    if w > 0 {
+        parts.push(format!("{w} waiting"));
+    }
+    if other > 0 {
+        parts.push(format!("{other} ending"));
+    }
+    if parts.is_empty() && finished > 0 {
+        parts.push(format!("{finished} finished"));
+    }
     parts.join(" · ")
 }
 
-/// The id of the HPC whose notes and jobs show: the one chosen, else the
-/// one this project runs on, else the first connected, else the first.
-pub fn open_id(rows: &[Row], ui: &Ui) -> Option<String> {
-    if let Some(id) = &ui.open {
-        if rows.iter().any(|r| &r.id == id) {
-            return Some(id.clone());
-        }
-    }
-    rows.iter()
-        .find(|r| r.own())
-        .or_else(|| rows.iter().find(|r| r.master.is_some()))
-        .or_else(|| rows.first())
-        .map(|r| r.id.clone())
-}
-
-fn controls(row: &Row, ui: &Ui) -> Value {
-    let p = json!({"hpc": row.id});
-    // The state is in the section's title; the row holds what to do.
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    if !row.own() {
-        match (&row.connecting, row.master) {
-            (Some(Connecting::Running), _) => {
-                left.push(json!({"type": "status", "text": "Signing in…", "state": "busy"}));
-                left.push(button("Cancel", "connect-stop", p.clone()));
-            }
-            (_, Some(Master::Own)) => left.push(button("Disconnect", "disconnect", p.clone())),
-            (_, Some(_)) => left.push(quiet("opened elsewhere")),
-            (_, None) => left.push(
-                json!({"type": "button", "label": "Connect", "action": "connect",
-                "payload": p, "tone": "accent"}),
-            ),
-        }
-        if ui.confirm_remove.as_deref() == Some(row.id.as_str()) {
-            right.push(quiet("Remove from this project?"));
-            right.push(
-                json!({"type": "button", "label": "Remove", "action": "remove",
-                "payload": p, "tone": "bad"}),
-            );
-            right.push(button("Keep", "remove-keep", json!({})));
-        } else {
-            right.push(json!({"type": "button", "label": "Remove",
-                "action": "remove-ask", "payload": p, "title": "Removes it from this project; nothing on the HPC changes."}));
-        }
-    }
-    let mut children = vec![json!({"type": "row", "gap": "small", "children": left})];
-    children.extend(right);
-    json!({"type": "row", "align": "between", "children": children})
-}
-
-/// Signing in from a terminal: the same connection, opened where the
-/// user types. The `signin` node's fallback, and the way out when a
-/// sign-in here did not finish.
+/// Signing in from a terminal: the same connection, opened where the user
+/// types. The `signin` node's fallback, and the way out when a sign-in
+/// here did not finish.
 fn terminal_way(row: &Row) -> Value {
     json!({"type": "stack", "gap": "small", "children": [
-        quiet("Or sign in from a terminal, then Check again:"),
         {"type": "code", "text": row.terminal, "language": "sh"},
         {"type": "row", "gap": "small", "children": [
-            button("Copy", "copy", json!({"text": row.terminal})),
-            button("Check again", "check", json!({"hpc": row.id})),
+            small("Copy", "copy", json!({"text": row.terminal})),
+            small("Check again", "check", json!({"hpc": row.id})),
         ]},
     ]})
 }
 
-fn connect_help(row: &Row) -> Option<Value> {
+/// The card's head: subtitle, badge, status, its buttons and its menu.
+fn head(row: &Row, s: &Screen, card: &mut serde_json::Map<String, Value>) {
     let p = json!({"hpc": row.id});
+    if !row.kind.words().is_empty() {
+        card.insert("subtitle".into(), json!(row.kind.words()));
+    }
+    let mut actions = Vec::new();
+    if row.own() {
+        card.insert(
+            "badges".into(),
+            json!([{"text": "this project runs here", "tone": "accent"}]),
+        );
+        let [(q, f), _] = split(row, &s.workspace);
+        let words = counts(&q, f.len());
+        if !words.is_empty() {
+            card.insert("status".into(), json!({"text": words}));
+        }
+    } else if s.ui.confirm_remove.as_deref() == Some(row.id.as_str()) {
+        card.insert(
+            "status".into(),
+            json!({"text": "Remove from this project?"}),
+        );
+        actions.push(
+            json!({"type": "button", "label": "Remove", "action": "remove",
+            "payload": p, "tone": "bad", "size": "small"}),
+        );
+        actions.push(small("Keep", "remove-keep", json!({})));
+    } else {
+        let state = match state_words(row) {
+            "signing in" => Some("busy"),
+            "connected" => Some("ok"),
+            "not connected" => Some("idle"),
+            _ => None,
+        };
+        let mut status = json!({"text": state_words(row)});
+        if let Some(st) = state {
+            status["state"] = json!(st);
+        }
+        card.insert("status".into(), status);
+        match (&row.connecting, row.master) {
+            (Some(Connecting::Running), _) => {
+                actions.push(small("Cancel", "connect-stop", p.clone()))
+            }
+            (_, None) => actions.push(small("Connect", "connect", p.clone())),
+            _ => {}
+        }
+    }
+    if !actions.is_empty() {
+        card.insert("actions".into(), json!(actions));
+    }
+    let edit = |note: &str| json!({"hpc": row.id, "note": note});
+    let mut menu = vec![
+        json!({"label": "Edit shared note", "action": "edit", "payload": edit("about")}),
+        json!({"label": "Edit project note", "action": "edit", "payload": edit("project")}),
+        json!({"label": "Refresh", "action": "refresh", "payload": {}}),
+    ];
+    if row.master == Some(Master::Own) {
+        menu.push(json!({"label": "Disconnect", "action": "disconnect", "payload": p}));
+    }
+    if !row.own() {
+        menu.push(
+            json!({"label": "Remove from this project", "action": "remove-ask",
+            "payload": p, "tone": "bad"}),
+        );
+    }
+    card.insert("menu".into(), json!(menu));
+}
+
+/// The sign-in, or why it did not finish: first in the card.
+fn connect_help(row: &Row) -> Vec<Value> {
     match &row.connecting {
         // ssh's question (a password, a code, a host key) shows here while
         // it asks; the answer goes to ssh only.
-        Some(Connecting::Running) => row.connect_job.as_ref().map(|job| {
-            json!({"type": "signin", "job": job,
+        Some(Connecting::Running) => row
+            .connect_job
+            .as_ref()
+            .map(|job| {
+                json!({"type": "signin", "job": job,
                 "label": format!("Sign in to {}", row.name),
                 "fallback": terminal_way(row)})
-        }),
-        Some(Connecting::SignIn(why)) => Some(json!({
-        "type": "stack", "gap": "small", "children": [
-            {"type": "callout", "tone": "warn", "text": why, "actions": [
-                {"type": "button", "label": "Connect again", "action": "connect",
-                 "payload": p, "tone": "accent"},
-            ]},
-            {"type": "section", "title": "Sign in from a terminal", "collapsed": true,
-             "children": [terminal_way(row)]},
-        ]})),
-        Some(Connecting::Failed(why)) => Some(json!({
-            "type": "callout", "tone": "bad", "text": why,
-            "actions": [button("Check again", "check", p)]})),
-        _ => None,
+            })
+            .into_iter()
+            .collect(),
+        Some(Connecting::SignIn(why)) => vec![
+            trouble(why),
+            json!({"type": "section", "title": "Sign in from a terminal", "level": 2,
+                "collapsed": true, "children": [terminal_way(row)]}),
+        ],
+        Some(Connecting::Failed(why)) => vec![trouble(why)],
+        None => vec![],
     }
 }
 
-/// A note as markdown that keeps its lines: a plain line after an agent's
-/// `- ` line would otherwise join that list item (a lazy continuation).
-pub fn shown_markdown(text: &str) -> String {
+/// An agent's dated line (`- 2026-12-03: …`, see `notes::dated_line`) as
+/// the view says it: `*3 Dec · agent:* …`, the year only when it is not
+/// `year`.
+fn agent_line(line: &str, year: &str) -> Option<String> {
+    let rest = line.strip_prefix("- ")?;
+    let (date, text) = rest.split_once(": ")?;
+    let b = date.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !digits(0..4)
+        || !digits(5..7)
+        || !digits(8..10)
+    {
+        return None;
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.get(date[5..7].parse::<usize>().ok()?.checked_sub(1)?)?;
+    let day = date[8..10].parse::<u32>().ok()?;
+    let when = if &date[..4] == year {
+        format!("{day} {month}")
+    } else {
+        format!("{day} {month} {}", &date[..4])
+    };
+    Some(format!("*{when} · agent:* {text}"))
+}
+
+/// A note as markdown that keeps its lines: an agent's dated line is its
+/// own paragraph (a plain line after it would otherwise join it).
+pub fn shown_markdown(text: &str, year: &str) -> String {
     let mut out = String::new();
-    let mut in_list = false;
+    let mut fenced = false;
     for line in text.lines() {
-        let item = line.trim_start().starts_with("- ") || line.trim_start().starts_with("* ");
-        if in_list && !item && !line.trim().is_empty() {
-            out.push('\n');
+        if fence(line) {
+            fenced = !fenced;
         }
-        out.push_str(line);
-        out.push('\n');
-        in_list = item;
+        match agent_line(line, year).filter(|_| !fenced) {
+            Some(l) => {
+                if !out.is_empty() && !out.ends_with("\n\n") {
+                    out.push('\n');
+                }
+                out.push_str(&l);
+                out.push_str("\n\n");
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
     }
     out.trim_end().to_string()
 }
 
-/// One note: read-only with Edit, or a form while it is edited (the host
-/// keeps a field's typed text when the view is drawn again).
-fn note(row: &Row, ui: &Ui, which: &str, label: &str, value: &str, placeholder: &str) -> Value {
-    let p = json!({"hpc": row.id, "note": which});
-    let editing = ui
-        .editing
-        .as_ref()
-        .is_some_and(|(h, n, _)| h == &row.id && n == which);
+fn fence(line: &str) -> bool {
+    line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~")
+}
+
+/// Whether `text` leaves a code fence open.
+fn open_fence(text: &str) -> bool {
+    text.lines().filter(|l| fence(l)).count() % 2 == 1
+}
+
+/// The byte where a long line may be cut at or before `max`: after a
+/// space, never inside an inline code span; else at a character.
+fn word_cut(line: &str, max: usize) -> usize {
+    let mut end = max.min(line.len());
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let at = line[..end]
+        .rfind(' ')
+        .filter(|&i| i > end / 2)
+        .unwrap_or(end);
+    let ticks = line[..at].matches('`').count();
+    if ticks % 2 == 1 {
+        let back = line[..at].rfind('`').unwrap_or(at);
+        if back > 0 {
+            return back;
+        }
+    }
+    at
+}
+
+/// A note split for showing: its head, and the rest (with how many lines
+/// it has) when there is more. Cuts at a line's end, or in a line too long
+/// to show whole at a word; a code fence open at the cut is closed there
+/// and opened again in the rest.
+pub fn note_parts(
+    text: &str,
+    lines_most: usize,
+    head_most: usize,
+) -> (String, Option<(String, usize)>) {
+    let mut head = String::new();
+    let mut taken = 0;
+    let mut rest_at = text.len();
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        if n == lines_most {
+            rest_at = taken;
+            break;
+        }
+        if head.len() + line.len() > head_most {
+            if n > 0 {
+                rest_at = taken;
+            } else {
+                // One line longer than the head: cut it at a word.
+                let cut = word_cut(line, head_most);
+                head.push_str(&line[..cut]);
+                head.push_str(" …");
+                rest_at = taken + cut;
+            }
+            break;
+        }
+        head.push_str(line);
+        taken += line.len();
+    }
+    if rest_at >= text.len() {
+        return (text.to_string(), None);
+    }
+    let mut rest = text[rest_at..].trim_start().to_string();
+    let mut head = head.trim_end().to_string();
+    if head.ends_with('…') {
+        rest.insert_str(0, "… ");
+    }
+    if open_fence(&head) {
+        head.push_str("\n```");
+        rest.insert_str(0, "```\n");
+    }
+    let more = text[rest_at..].trim().lines().count().max(1);
+    (head, Some((rest, more)))
+}
+
+/// One note: a label over the text in a tinted block, its rest behind a
+/// quiet "N more lines", or while it is edited, a field in its place with
+/// the whole note (the host keeps typed text across redraws).
+fn note(row: &Row, s: &Screen, which: &str, label: &str, value: &str, max: usize) -> Vec<Value> {
+    let editing =
+        s.ui.editing
+            .as_ref()
+            .is_some_and(|(h, n, _)| h == &row.id && n == which);
     if editing {
         let action = if which == "about" {
             "save-about"
         } else {
             "save-project"
         };
-        return json!({"type": "stack", "gap": "small", "children": [
+        return vec![json!({"type": "stack", "gap": "small", "children": [
             {"type": "form", "action": action, "payload": {"hpc": row.id}, "submit": "Save", "children": [
-                {"type": "textfield", "label": label, "name": "text", "multiline": true,
-                 "value": value, "placeholder": placeholder},
+                {"type": "textfield", "label": label, "name": "text", "multiline": true, "value": value},
             ]},
-            alone(button("Cancel", "edit-cancel", json!({}))),
-        ]});
+            {"type": "row", "children": [small("Cancel", "edit-cancel", json!({}))]},
+        ]})];
     }
-    let body = if value.trim().is_empty() {
-        quiet(placeholder)
-    } else {
-        json!({"type": "markdown", "text": shown_markdown(value)})
-    };
-    json!({"type": "stack", "gap": "small", "children": [
-        {"type": "row", "align": "between", "children": [
-            {"type": "heading", "text": label, "level": 4},
-            button("Edit", "edit", p),
-        ]},
-        body,
-    ]})
+    if value.trim().is_empty() {
+        let empty = if which == "about" && row.about.read_ms.is_none() && !row.readable() {
+            "*Not read yet*"
+        } else {
+            "*Nothing yet*"
+        };
+        return vec![json!({"type": "markdown", "label": label, "text": empty})];
+    }
+    let (head, rest) = note_parts(value, NOTE_LINES, NOTE_HEAD.min(max));
+    let mut out = vec![
+        json!({"type": "markdown", "label": label, "text": shown_markdown(&head, &row.today(s.now)[..4])}),
+    ];
+    if let Some((rest, lines)) = rest {
+        // What the view carries of the rest is bounded too; Edit has it all.
+        let room = max.saturating_sub(head.len());
+        let (mut shown, cut) = note_parts(&rest, usize::MAX, room.max(NOTE_LEAST / 2));
+        if cut.is_some() {
+            shown.push_str("\n\n*The rest is in Edit.*");
+        }
+        let title = if head.ends_with('…') && lines == 1 {
+            "The rest of this line".to_string()
+        } else if lines == 1 {
+            "1 more line".to_string()
+        } else {
+            format!("{lines} more lines")
+        };
+        out.push(
+            json!({"type": "section", "title": title, "level": 2, "collapsed": true,
+            // A blank label: the rest in the note's own tinted block.
+            "children": [{"type": "markdown", "label": " ", "text": shown_markdown(&shown, &row.today(s.now)[..4])}]}),
+        );
+    }
+    out
 }
 
-fn notes(row: &Row, ui: &Ui, now: u64) -> Vec<Value> {
-    let mut about_note = if row.own() {
-        "Shared by every project that uses this cluster".to_string()
-    } else {
-        format!("Shared by every project that uses {}", row.name)
-    };
-    match row.about.read_ms {
-        Some(t) => about_note.push_str(&format!(" · as of {}", row.clock(now, t))),
-        None if !row.readable() => about_note.push_str(" · not read yet"),
-        None => {}
-    }
+fn notes(row: &Row, s: &Screen, max: usize) -> Vec<Value> {
+    let mut label = "About this HPC · shared".to_string();
     if row.about.waiting() && row.about.locked.is_none() {
-        about_note.push_str(if row.readable() {
+        label.push_str(if row.readable() {
             " · saving"
         } else {
-            " · your changes are kept here until it is connected"
+            " · kept here until connected"
         });
     }
-    let mut out = vec![
-        note(
-            row,
-            ui,
-            "about",
-            "About this HPC",
-            &row.about.shown(),
-            "What compute is there, which accounts, the rules, how to copy data to and from it.",
-        ),
-        quiet(&about_note),
-    ];
+    let mut out = note(row, s, "about", &label, &row.about.shown(), max);
     for problem in [&row.about.locked, &row.about.problem]
         .into_iter()
         .flatten()
     {
-        out.push(warn(problem));
+        out.push(trouble(problem));
     }
-    out.push(note(
+    out.extend(note(
         row,
-        ui,
+        s,
         "project",
         "In this project",
         &row.project,
-        "Which account this work charges, where its inputs and results go.",
+        max,
     ));
     out
 }
@@ -324,15 +534,16 @@ fn log_button(row: &Row, id: &str, workspace: &str) -> Option<Value> {
     Some(match row.logs.get(id) {
         Some(f) if f.path.is_empty() => quiet("no log known"),
         Some(f) if f.guess => json!({"type": "button", "label": "Copy likely log path",
-            "action": "copy", "payload": {"text": f.path},
+            "action": "copy", "payload": {"text": f.path}, "size": "small",
             "title": format!("A guess: Slurm no longer knows this job. {}", f.path)}),
         Some(f) if row.own() && inside(&f.path, workspace) => {
             let rel = f.path[workspace.trim_end_matches('/').len()..].trim_start_matches('/');
-            json!({"type": "button", "label": "Log", "action": "open-file", "payload": {"file": rel}})
+            json!({"type": "button", "label": "Log", "action": "open-file",
+                "payload": {"file": rel}, "size": "small"})
         }
         Some(f) => json!({"type": "button", "label": "Copy log path", "action": "copy",
-            "payload": {"text": f.path}, "title": f.path}),
-        None if row.readable() => button("Log", "log", json!({"hpc": row.id, "job": id})),
+            "payload": {"text": f.path}, "title": f.path, "size": "small"}),
+        None if row.readable() => small("Log", "log", json!({"hpc": row.id, "job": id})),
         None => return None,
     })
 }
@@ -342,158 +553,259 @@ fn array_tasks(j: &QueueJob) -> Option<u64> {
 }
 
 fn queue_item(row: &Row, j: &QueueJob, s: &Screen) -> Value {
-    let mut actions: Vec<Value> = log_button(row, &j.id, &s.workspace).into_iter().collect();
+    // A job that waits has written nothing yet.
+    let mut actions: Vec<Value> = if waiting(j) {
+        Vec::new()
+    } else {
+        log_button(row, &j.id, &s.workspace).into_iter().collect()
+    };
     if row.readable() {
+        let p = json!({"hpc": row.id, "job": j.id});
         if s.ui.confirm.as_ref() == Some(&(row.id.clone(), j.id.clone())) {
             let label = match array_tasks(j) {
                 Some(n) => format!("Yes, cancel all {n} tasks"),
                 None => "Yes, cancel it".to_string(),
             };
             actions.push(json!({"type": "button", "label": label, "action": "cancel",
-                "payload": {"hpc": row.id, "job": j.id}, "tone": "bad"}));
-            actions.push(button("Keep", "cancel-keep", json!({})));
+                "payload": p, "tone": "bad", "size": "small"}));
+            actions.push(small("Keep", "cancel-keep", json!({})));
         } else {
-            let title = if array_tasks(j).is_some() {
-                "Cancels every task of this array"
-            } else {
-                "Asks first"
-            };
-            actions.push(
-                json!({"type": "button", "label": "Cancel", "action": "cancel-ask",
-                "payload": {"hpc": row.id, "job": j.id}, "title": title}),
-            );
+            let mut b = small("Cancel", "cancel-ask", p);
+            if array_tasks(j).is_some() {
+                b["title"] = json!("Cancels every task of this array");
+            }
+            actions.push(b);
         }
     }
+    let state = if running(j) {
+        "busy"
+    } else if waiting(j) {
+        "idle"
+    } else {
+        "warn"
+    };
     let name = if j.name.is_empty() { "job" } else { &j.name };
-    json!({"title": format!("{name} · {}", j.id), "subtitle": status_line(j, &row.today(s.now)), "actions": actions})
+    json!({"title": short(name, JOB_NAME_MAX), "meta": j.id, "mono": true, "state": state,
+        "subtitle": short(&status_line(j, &row.today(s.now)), LINE_MAX), "actions": actions})
 }
 
 fn finished_item(row: &Row, j: &FinishedJob, s: &Screen) -> Value {
+    let ok = |st: &str| st == "COMPLETED";
+    let good = match &j.array {
+        Some(counts) => counts.keys().all(|st| ok(st)),
+        None => ok(&j.state) && (j.exit.is_empty() || j.exit == "0:0"),
+    };
+    let state = if good {
+        "ok"
+    } else if j.state.starts_with("CANCELLED") {
+        "warn"
+    } else {
+        "bad"
+    };
     let name = if j.name.is_empty() { "job" } else { &j.name };
-    json!({"title": format!("{name} · {}", j.id), "subtitle": finished_line(j),
+    json!({"title": short(name, JOB_NAME_MAX), "meta": j.id, "mono": true, "state": state,
+        "subtitle": short(&finished_line(j), LINE_MAX),
         "actions": log_button(row, &j.id, &s.workspace).into_iter().collect::<Vec<_>>()})
 }
 
-/// How many rows a list of the open HPC shows now.
-fn shown_rows(ui: &Ui) -> usize {
-    PAGE.saturating_mul((ui.more as usize).saturating_add(1))
-        .min(ROWS_MAX)
+/// Which list of a card: running and waiting, finished, or both in one
+/// (when neither pages), and the user's other jobs there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    Queue,
+    Finished,
+    Both,
+    Other,
 }
 
-fn list(items: Vec<Value>, limit: usize, row: &Row) -> Value {
-    let n = items.len();
-    let mut items = items;
-    items.truncate(limit);
-    let mut out = vec![json!({"type": "list", "items": items})];
-    if n > limit {
-        let more = n - limit;
-        if limit < ROWS_MAX {
-            out.push(json!({"type": "row", "gap": "small", "children": [
-                quiet(&format!("{more} more")),
-                button("Show more", "more", json!({"hpc": row.id})),
-            ]}));
-        } else {
-            out.push(quiet(&format!(
-                "and {more} more (slurm_jobs gives agents the rest)"
-            )));
+impl Part {
+    fn word(self) -> &'static str {
+        match self {
+            Part::Queue => "queue",
+            Part::Finished => "finished",
+            Part::Both => "both",
+            Part::Other => "other",
         }
     }
-    json!({"type": "stack", "gap": "small", "children": out})
+
+    fn from_word(w: &str) -> Option<Part> {
+        [Part::Queue, Part::Finished, Part::Both, Part::Other]
+            .into_iter()
+            .find(|p| p.word() == w)
+    }
 }
 
-fn jobs(row: &Row, s: &Screen) -> Vec<Value> {
-    let j = &row.jobs;
-    let mut out = vec![json!({"type": "heading", "text": "Slurm jobs", "level": 3})];
-    match j.queue_ms {
-        Some(t) if row.readable() => out.push(quiet(&format!("As of {}", row.clock(s.now, t)))),
-        Some(t) => out.push(quiet(&format!(
-            "As of {}; connect to see them now",
-            row.clock(s.now, t)
-        ))),
-        None if row.readable() => out.push(quiet("Reading…")),
-        None => {
-            out.push(quiet("Connect to see its jobs."));
-            return out;
-        }
-    }
-    if let Some(p) = &j.problem {
-        out.push(warn(p));
-    }
-    if let Some(d) = &j.detail {
-        out.push(quiet(d));
-    }
-    let limit = shown_rows(&s.ui);
-    let mine = |dir: &str| !row.own() || inside(dir, &s.workspace);
-    let (q_here, q_other): (Vec<&QueueJob>, Vec<&QueueJob>) =
-        j.queue.iter().partition(|q| mine(&q.workdir));
-    let (f_here, f_other): (Vec<&FinishedJob>, Vec<&FinishedJob>) =
-        j.finished.iter().partition(|f| mine(&f.workdir));
-    let body = |queue: &[&QueueJob], finished: &[&FinishedJob], out: &mut Vec<Value>| {
-        if queue.is_empty() {
-            out.push(quiet("Nothing running or waiting."));
-        } else {
-            out.push(list(
-                queue.iter().map(|q| queue_item(row, q, s)).collect(),
-                limit,
-                row,
-            ));
-        }
-        if !finished.is_empty() {
-            out.push(text("Finished"));
-            out.push(list(
-                finished.iter().map(|f| finished_item(row, f, s)).collect(),
-                limit,
-                row,
-            ));
-        }
+enum Which<'a> {
+    Q(&'a QueueJob),
+    F(&'a FinishedJob),
+}
+
+/// One list's rows from `from`, at most `count`, and how many it has.
+fn items(row: &Row, s: &Screen, part: Part, from: usize, count: usize) -> (Vec<Value>, usize) {
+    let [(q, f), (qo, fo)] = split(row, &s.workspace);
+    let (queue, finished): (&[&QueueJob], &[&FinishedJob]) = match part {
+        Part::Queue => (&q, &[]),
+        Part::Finished => (&[], &f),
+        Part::Both => (&q, &f),
+        Part::Other => (&qo, &fo),
     };
-    body(&q_here, &f_here, &mut out);
-    if j.accounting_off {
-        out.push(quiet("This cluster keeps no record of finished jobs."));
+    let total = queue.len() + finished.len();
+    let out = queue
+        .iter()
+        .map(|q| Which::Q(q))
+        .chain(finished.iter().map(|f| Which::F(f)))
+        .skip(from)
+        .take(count)
+        .map(|w| match w {
+            Which::Q(q) => queue_item(row, q, s),
+            Which::F(f) => finished_item(row, f, s),
+        })
+        .collect();
+    (out, total)
+}
+
+/// A list of jobs showing its first `first` rows; the rest page in through
+/// the `jobs` query.
+fn job_list(row: &Row, s: &Screen, part: Part, label: Option<String>, first: usize) -> Value {
+    let (shown, total) = items(row, s, part, 0, first);
+    let mut list = json!({"type": "list", "items": shown});
+    if let Some(l) = label {
+        list["label"] = json!(l);
     }
-    let others = q_other.len() + f_other.len();
-    if others > 0 {
-        let mut inner = Vec::new();
-        body(&q_other, &f_other, &mut inner);
-        out.push(json!({"type": "section", "collapsed": true,
-            "title": format!("Your other jobs ({others})"), "children": inner}));
+    if total > first {
+        list["more"] = json!({"query": "jobs",
+            "args": {"hpc": row.id, "list": part.word(), "from": first}});
+    }
+    list
+}
+
+/// The next page of a list (the `jobs` query's answer).
+pub fn page(s: &Screen, args: &Value) -> Value {
+    let hpc = args["hpc"].as_str().unwrap_or("");
+    let part = Part::from_word(args["list"].as_str().unwrap_or("")).unwrap_or(Part::Both);
+    let from = args["from"].as_u64().unwrap_or(0) as usize;
+    let Some(row) = s.rows.iter().find(|r| r.id == hpc) else {
+        return json!({"items": []});
+    };
+    let (shown, total) = items(row, s, part, from, PAGE);
+    let mut out = json!({"items": shown});
+    if from + PAGE < total {
+        out["more"] = json!({"query": "jobs",
+            "args": {"hpc": hpc, "list": part.word(), "from": from + PAGE}});
     }
     out
 }
 
-fn row_section(row: &Row, s: &Screen, open: bool) -> Value {
-    let mut children = Vec::new();
-    if !row.own() {
-        children.push(controls(row, &s.ui));
+/// How many rows each list starts with: (running and waiting, finished,
+/// the user's others).
+type Firsts = (usize, usize, usize);
+
+fn jobs(row: &Row, s: &Screen, first: Firsts) -> Vec<Value> {
+    let j = &row.jobs;
+    let when = match j.queue_ms {
+        Some(t) if row.readable() => format!("as of {}", row.clock(s.now, t)),
+        Some(t) => format!("last checked {}", row.clock(s.now, t)),
+        None if row.readable() => "reading".to_string(),
+        None => return vec![],
+    };
+    let [(q, f), (qo, fo)] = split(row, &s.workspace);
+    let mut out = Vec::new();
+    let label = if q.is_empty() && f.is_empty() && j.queue_ms.is_some() {
+        format!("Slurm jobs · {when} · none")
+    } else {
+        format!("Slurm jobs · {when}")
+    };
+    if q.len() <= first.0 && f.len() <= first.1 {
+        out.push(job_list(row, s, Part::Both, Some(label), first.0 + first.1));
+    } else {
+        // Each pages on its own: running and waiting stay on top.
+        if q.is_empty() {
+            out.push(job_list(row, s, Part::Both, Some(label), first.1));
+        } else {
+            out.push(job_list(row, s, Part::Queue, Some(label), first.0));
+            if !f.is_empty() {
+                out.push(job_list(
+                    row,
+                    s,
+                    Part::Finished,
+                    Some(format!("Finished · {}", f.len())),
+                    first.1,
+                ));
+            }
+        }
     }
-    if let Some(help) = connect_help(row) {
-        children.push(help);
+    if let Some(p) = &j.problem {
+        out.push(trouble(p));
     }
+    if let Some(d) = &j.detail {
+        out.push(quiet(d));
+    }
+    if j.accounting_off {
+        out.push(quiet("This cluster keeps no record of finished jobs."));
+    }
+    if !qo.is_empty() || !fo.is_empty() {
+        out.push(json!({"type": "section", "level": 2, "collapsed": true,
+            "title": format!("Your other jobs here: {}", counts(&qo, fo.len())),
+            "children": [job_list(row, s, Part::Other, None, first.2)]}));
+    }
+    out
+}
+
+/// Whether a card starts closed. With a few HPCs: one not connected with
+/// nothing known. With many: all but the one this project runs on and
+/// connected ones with jobs. One that asks for the user (signing in, a
+/// problem, an edit, a remove to confirm) is open.
+fn starts_closed(row: &Row, s: &Screen) -> bool {
+    let wants = row.connecting.is_some()
+        || row.problem.is_some()
+        || s.ui.editing.as_ref().is_some_and(|(h, _, _)| h == &row.id)
+        || s.ui.confirm_remove.as_deref() == Some(row.id.as_str());
+    if row.own() || wants {
+        return false;
+    }
+    if s.rows.len() > OPEN_MOST {
+        let busy = !row.jobs.queue.is_empty() || !row.jobs.finished.is_empty();
+        !(row.master.is_some() && busy)
+    } else {
+        row.master.is_none() && row.blank()
+    }
+}
+
+/// `text` cut to `max` characters, ending in "…".
+fn short(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+fn card(row: &Row, s: &Screen, first: Firsts, note_max: usize) -> Value {
+    let mut children = connect_help(row);
     if let Some(p) = &row.problem {
-        children.push(warn(p));
+        children.push(trouble(p));
     }
     if let Some(d) = &row.detail {
         children.push(quiet(d));
     }
-    if open {
-        children.extend(notes(row, &s.ui, s.now));
-        if row.own() || row.kind == Kind::Slurm {
-            children.extend(jobs(row, s));
-        }
-    } else {
-        let label = if row.own() || row.kind == Kind::Slurm {
-            "Show notes and jobs"
-        } else {
-            "Show notes"
-        };
-        children.push(button(label, "open", json!({"hpc": row.id})));
+    children.extend(notes(row, s, note_max));
+    if row.slurm() {
+        children.extend(jobs(row, s, first));
     }
-    json!({"type": "section", "title": title(row), "collapsed": !open, "children": children})
+    let mut c = serde_json::Map::new();
+    c.insert("type".into(), json!("card"));
+    c.insert("title".into(), json!(short(&row.name, NAME_MAX)));
+    c.insert("collapsible".into(), json!(true));
+    c.insert("collapsed".into(), json!(starts_closed(row, s)));
+    head(row, s, &mut c);
+    c.insert("children".into(), json!(children));
+    Value::Object(c)
 }
 
 fn request_callout(r: &Request, rows: &[Row]) -> Value {
     let p = json!({"request": r.id});
-    let (title, mut body) = match &r.ask {
+    let (title, body) = match &r.ask {
         Ask::Add { host, name } => {
             let shown = crate::model::clean_name(name, host);
             let title = if shown == crate::model::default_name(host) {
@@ -501,11 +813,7 @@ fn request_callout(r: &Request, rows: &[Row]) -> Value {
             } else {
                 format!("An agent asks to add {host} as “{shown}”")
             };
-            (
-                title,
-                "Agents in this project may use this HPC, through your connection when it is open."
-                    .to_string(),
-            )
+            (title, "Its agents may then use it through your connection.")
         }
         Ask::Connect { hpc } => {
             let name = rows
@@ -514,16 +822,18 @@ fn request_callout(r: &Request, rows: &[Row]) -> Value {
                 .map_or(hpc.as_str(), |row| row.name.as_str());
             (
                 format!("An agent asks to connect {name}"),
-                "You sign in yourself; the agent never sees a password.".to_string(),
+                "You sign in yourself; the agent never sees a password.",
             )
         }
     };
-    if !r.why.is_empty() {
-        body = format!("“{}” — {body}", r.why);
-    }
-    json!({"type": "callout", "tone": "accent", "title": title, "text": body, "actions": [
-        {"type": "button", "label": "Accept", "action": "accept", "payload": p, "tone": "accent"},
-        button("Decline", "decline", p),
+    let text = if r.why.is_empty() {
+        body.to_string()
+    } else {
+        format!("“{}”", r.why)
+    };
+    json!({"type": "callout", "tone": "accent", "title": title, "text": text, "actions": [
+        {"type": "button", "label": "Accept", "action": "accept", "payload": p, "tone": "accent", "size": "small"},
+        small("Decline", "decline", p),
     ]})
 }
 
@@ -531,59 +841,89 @@ fn add_form(ui: &Ui) -> Value {
     let mut children = vec![
         json!({"type": "form", "action": "add", "submit": "Add", "children": [
             {"type": "textfield", "label": "Host", "name": "host",
-             "placeholder": "An alias from your ssh config, or user@host"},
-            {"type": "textfield", "label": "Name (optional)", "name": "name"},
+             "placeholder": "an alias from your ssh config, or user@host"},
+            {"type": "textfield", "label": "Name", "name": "name", "placeholder": "optional"},
         ]}),
-        quiet("Agents in this project may use this HPC, through your connection when it is open. Adding it installs and contacts nothing."),
     ];
     if let Some(e) = &ui.add_error {
         children.push(json!({"type": "text", "text": e, "tone": "bad", "size": "small"}));
     }
-    children.push(alone(button("Cancel", "add-close", json!({}))));
-    json!({"type": "card", "title": "Add an HPC", "children": children})
+    json!({"type": "card", "title": "Add an HPC",
+        "actions": [small("Cancel", "add-close", json!({}))], "children": children})
+}
+
+/// The project's name: its folder's.
+fn project_name(workspace: &str) -> &str {
+    workspace
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+}
+
+fn header(s: &Screen) -> Value {
+    let mut left = vec![json!({"type": "heading", "text": "HPC", "level": 2})];
+    let name = project_name(&s.workspace);
+    if !name.is_empty() {
+        left.push(json!({"type": "text", "text": name, "size": "small"}));
+    }
+    let mut children =
+        vec![json!({"type": "row", "gap": "small", "align": "center", "children": left})];
+    if !s.ui.adding && !s.rows.is_empty() {
+        children.push(
+            json!({"type": "button", "label": "Add an HPC", "icon": "plus",
+            "action": "add-open", "payload": {}, "size": "small"}),
+        );
+    }
+    json!({"type": "row", "align": "between", "children": children})
+}
+
+/// Each list's first rows and each note's bytes, shared over the view.
+fn budget(s: &Screen) -> (Firsts, usize) {
+    let mut rows = 0;
+    let mut notes = 0;
+    for row in &s.rows {
+        if row.slurm() {
+            let [(q, f), (qo, fo)] = split(row, &s.workspace);
+            rows += q.len().min(QUEUE_FIRST) + f.len().min(FINISHED_FIRST);
+            rows += (qo.len() + fo.len()).min(OTHER_FIRST);
+        }
+        notes += usize::from(!row.about.shown().trim().is_empty());
+        notes += usize::from(!row.project.trim().is_empty());
+    }
+    let first = if rows <= ROWS_SHOWN {
+        (QUEUE_FIRST, FINISHED_FIRST, OTHER_FIRST)
+    } else {
+        ROWS_LEAST
+    };
+    (first, (NOTES_SHOWN / notes.max(1)).max(NOTE_LEAST))
 }
 
 /// The whole view.
 pub fn screen(s: &Screen) -> Value {
-    let mut root = Vec::new();
+    let mut root = vec![header(s)];
     for r in &s.requests {
         root.push(request_callout(r, &s.rows));
     }
     if let Some(m) = &s.ui.message {
         root.push(json!({"type": "callout", "text": m, "tone": "neutral",
-            "actions": [button("OK", "dismiss", json!({}))]}));
-    }
-    if s.rows.is_empty() && !s.ui.adding {
-        root.push(json!({"type": "empty", "title": "No HPCs in this project",
-            "text": "Add the clusters and servers this project may use for compute; its agents get their notes.",
-            "action": {"label": "Add an HPC…", "action": "add-open", "payload": {}}}));
-        return crate::ui_tree(root);
-    }
-    if !s.rows.is_empty() {
-        let mut top = Vec::new();
-        if s.busy {
-            top.push(json!({"type": "status", "text": "Reading", "state": "busy"}));
-        }
-        top.push(
-            json!({"type": "button", "label": "Refresh", "action": "refresh",
-            "payload": {}, "icon": "refresh",
-            "title": "Checks the connections; Slurm is read at most once a minute."}),
-        );
-        let align = if s.busy { "between" } else { "end" };
-        root.push(json!({"type": "row", "align": align, "children": top}));
-    }
-    let open = open_id(&s.rows, &s.ui);
-    for row in &s.rows {
-        root.push(row_section(
-            row,
-            s,
-            open.as_deref() == Some(row.id.as_str()),
-        ));
+            "actions": [small("OK", "dismiss", json!({}))]}));
     }
     if s.ui.adding {
         root.push(add_form(&s.ui));
-    } else {
-        root.push(alone(button("Add an HPC…", "add-open", json!({}))));
+    }
+    if s.rows.is_empty() {
+        if !s.ui.adding {
+            root.push(json!({"type": "card", "children": [{"type": "empty",
+                "title": "Compute this project can use",
+                "text": "Add a cluster or server, and agents here will know they can use it.",
+                "action": {"label": "Add an HPC", "action": "add-open", "payload": {}, "icon": "plus"}}]}));
+        }
+        return crate::ui_tree(root);
+    }
+    let (first, note_max) = budget(s);
+    for row in &s.rows {
+        root.push(card(row, s, first, note_max));
     }
     crate::ui_tree(root)
 }
@@ -627,11 +967,25 @@ mod tests {
         }
     }
 
+    fn cards(t: &Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        walk(t, &mut |v| {
+            if v["type"] == "card" && v["collapsible"] == true {
+                out.push(v.clone());
+            }
+        });
+        out
+    }
+
     #[test]
     fn empty_starts_with_one_line_and_add() {
         let t = screen(&screen_with(vec![], Ui::default()));
-        assert_eq!(t["root"]["children"][0]["type"], "empty");
-        assert_eq!(t["root"]["children"][0]["action"]["action"], "add-open");
+        let kids = t["root"]["children"].as_array().unwrap();
+        assert_eq!(kids[0]["children"][0]["children"][1]["text"], "proj");
+        // No second Add in the header: the empty card holds the one.
+        assert!(!kids[0].to_string().contains("add-open"));
+        assert_eq!(kids[1]["children"][0]["type"], "empty");
+        assert_eq!(kids[1]["children"][0]["action"]["action"], "add-open");
         let t = screen(&screen_with(
             vec![],
             Ui {
@@ -641,11 +995,11 @@ mod tests {
         ));
         let s = t.to_string();
         assert!(s.contains("\"action\":\"add\""));
-        assert!(s.contains("installs and contacts nothing"));
+        assert!(!s.contains("\"empty\""));
     }
 
     #[test]
-    fn rows_say_their_state_and_jobs_come_project_first() {
+    fn cards_say_their_state_and_jobs_come_project_first() {
         let (queue, _) = parse_squeue(
             "1|1|N/A|RUNNING|None|node-12|1:00:00|N/A|0:10|4|8G|/home/u/proj/a|mine\n\
              2|2|N/A|PENDING|Priority|||N/A|0:00|4|8G|/home/u/elsewhere|theirs\n",
@@ -680,41 +1034,50 @@ mod tests {
             terminal: crate::ssh::terminal_command("gpu-cluster"),
             ..Row::default()
         };
+        let blank = Row {
+            id: "lab".into(),
+            name: "lab-server".into(),
+            host: Some("lab-server".into()),
+            kind: Kind::Server,
+            checked_ms: Some(1),
+            ..Row::default()
+        };
         let ui = Ui {
             confirm: Some(("here".into(), "1".into())),
             ..Ui::default()
         };
-        let t = screen(&screen_with(vec![own, other], ui));
+        let t = screen(&screen_with(vec![own, other, blank], ui));
+        let c = cards(&t);
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0]["subtitle"], "Slurm cluster");
+        assert_eq!(c[0]["badges"][0]["text"], "this project runs here");
+        assert_eq!(c[0]["status"], json!({"text": "1 running"}));
+        assert!(c[0]["actions"].is_null());
+        assert!(!c[0]["menu"].to_string().contains("remove"));
+        assert_eq!(
+            c[1]["status"],
+            json!({"text": "not connected", "state": "idle"})
+        );
+        assert_eq!(c[1]["actions"][0]["action"], "connect");
+        assert_eq!(c[1]["collapsed"], false, "its problem shows");
+        assert!(c[1]["menu"].to_string().contains("\"tone\":\"bad\""));
+        assert_eq!(c[2]["subtitle"], "server");
+        assert_eq!(c[2]["collapsed"], true, "nothing known: closed");
         let text = t.to_string();
-        assert!(text.contains("alpha · Slurm cluster · this project runs here"));
-        assert!(text.contains("gpu-cluster · Slurm cluster · not connected"));
         assert!(text.contains("Running on node-12 · 1 h left"));
-        assert!(text.contains("Your other jobs (1)"));
+        assert!(text.contains("Your other jobs here: 1 waiting"));
         assert!(text.contains("Yes, cancel it"));
         assert!(text.contains("used 0.5 of 1 GB · 1 of 1 CPUs"));
         assert!(text.contains("-fN gpu-cluster"));
         // A clock time on the HPC's clock (13:00Z is 2 pm there), not an age.
-        assert!(text.contains("As of 1:20 pm"), "{text}");
+        assert!(text.contains("Slurm jobs · as of 1:20 pm"), "{text}");
         assert!(!text.contains(" ago"));
-        // The own HPC is open; the other shows only its state and controls.
-        assert!(text.contains("Show notes and jobs"));
-        assert!(!text
-            .replace("RemoteCommand=none", "")
-            .to_lowercase()
-            .contains("remote"));
-        walk(&t, &mut |v| {
-            if let Some(a) = v.get("action").and_then(Value::as_str) {
-                assert!(
-                    a.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
-                    "{a}"
-                );
-            }
-        });
+        assert!(!text.contains("Show notes"));
+        check(&t);
     }
 
     #[test]
-    fn a_connect_on_its_way_shows_its_sign_in() {
+    fn a_connect_on_its_way_shows_its_sign_in_first() {
         let row = Row {
             id: "gpu".into(),
             name: "gpu-cluster".into(),
@@ -726,31 +1089,37 @@ mod tests {
             ..Row::default()
         };
         let t = screen(&screen_with(vec![row], Ui::default()));
-        let mut signin = None;
-        walk(&t, &mut |v| {
-            if v["type"] == "signin" {
-                signin = Some(v.clone());
-            }
-        });
-        let signin = signin.expect("a signin node");
-        assert_eq!(signin["job"], "j-1");
-        assert!(signin["fallback"].to_string().contains("-fN gpu-cluster"));
-        let text = t.to_string();
-        assert!(text.contains("Signing in…") && text.contains("connect-stop"));
+        let c = &cards(&t)[0];
+        assert_eq!(c["collapsed"], false);
+        assert_eq!(c["children"][0]["type"], "signin");
+        assert_eq!(c["children"][0]["job"], "j-1");
+        assert!(c["children"][0]["fallback"]
+            .to_string()
+            .contains("-fN gpu-cluster"));
+        assert_eq!(c["status"], json!({"text": "signing in", "state": "busy"}));
+        assert_eq!(c["actions"][0]["action"], "connect-stop");
         check(&t);
     }
 
     #[test]
     fn a_plain_line_after_an_agents_line_stays_its_own() {
         assert_eq!(
-            shown_markdown("a\n- 2026-12-09: x\nB"),
-            "a\n- 2026-12-09: x\n\nB"
+            shown_markdown("a\n- 2026-12-09: x\nB", "2026"),
+            "a\n\n*9 Dec · agent:* x\n\nB"
         );
-        assert_eq!(shown_markdown("- x\n- y"), "- x\n- y");
+        assert_eq!(
+            shown_markdown("- 2025-01-03: `--mem` y", "2026"),
+            "*3 Jan 2025 · agent:* `--mem` y"
+        );
+        assert_eq!(shown_markdown("- x\n- y", "2026"), "- x\n- y");
+        assert_eq!(
+            shown_markdown("```\n- 2026-12-09: x\n```", "2026"),
+            "```\n- 2026-12-09: x\n```"
+        );
     }
 
     #[test]
-    fn notes_are_read_only_until_edit() {
+    fn notes_are_labelled_blocks_until_edit() {
         let row = Row {
             id: "here".into(),
             name: "alpha".into(),
@@ -758,16 +1127,23 @@ mod tests {
             project: "Account: lab-a".into(),
             ..Row::default()
         };
-        let t = screen(&screen_with(vec![row.clone()], Ui::default())).to_string();
-        assert!(!t.contains("textfield"), "no field to lose typing in");
-        assert!(t.contains("\"action\":\"edit\""));
+        let t = screen(&screen_with(vec![row.clone()], Ui::default()));
+        let c = &cards(&t)[0];
+        assert_eq!(c["children"][0]["label"], "About this HPC · shared");
+        assert_eq!(c["children"][0]["text"], "*Nothing yet*");
+        assert_eq!(c["children"][1]["label"], "In this project");
+        assert!(!t.to_string().contains("textfield"));
+        assert!(c["menu"].to_string().contains("\"note\":\"project\""));
         let ui = Ui {
             editing: Some(("here".into(), "project".into(), NOW)),
             ..Ui::default()
         };
-        let t = screen(&screen_with(vec![row], ui)).to_string();
-        assert_eq!(t.matches("textfield").count(), 1);
-        assert!(t.contains("save-project") && t.contains("edit-cancel"));
+        let t = screen(&screen_with(vec![row], ui));
+        let c = &cards(&t)[0];
+        assert_eq!(c["children"][1]["children"][0]["type"], "form");
+        let s = t.to_string();
+        assert_eq!(s.matches("textfield").count(), 1);
+        assert!(s.contains("save-project") && s.contains("edit-cancel"));
     }
 
     #[test]
@@ -801,8 +1177,54 @@ mod tests {
         assert!(t.contains("Yes, cancel all 5 tasks"), "{t}");
     }
 
+    #[test]
+    fn rows_carry_their_marks() {
+        let (queue, _) = parse_squeue(
+            "1|1|N/A|RUNNING|None|node-12|1:00:00|N/A|0:10|4|8G|/home/u/proj|run\n\
+             2|2|N/A|PENDING|Priority|||N/A|0:00|4|8G|/home/u/proj|wait\n",
+        );
+        let finished = parse_sacct(
+            "3|COMPLETED|0:0|00:10:00|00:10:00|1|1G||1|2026-12-08T10:00:00|/home/u/proj|1|ok\n\
+             4|OUT_OF_MEMORY|0:125|00:10:00|00:10:00|1|1G||1|2026-12-08T10:00:00|/home/u/proj|1|oom\n",
+        )
+        .jobs;
+        let row = Row {
+            id: "here".into(),
+            name: "alpha".into(),
+            kind: Kind::Slurm,
+            jobs: Jobs {
+                queue_ms: Some(1),
+                queue,
+                finished_ms: Some(1),
+                finished,
+                ..Jobs::default()
+            },
+            ..Row::default()
+        };
+        let t = screen(&screen_with(vec![row], Ui::default()));
+        let mut marks = Vec::new();
+        walk(&t, &mut |v| {
+            if v["type"] == "list" {
+                for i in v["items"].as_array().unwrap() {
+                    assert_eq!(i["mono"], true);
+                    marks.push((i["title"].as_str().unwrap().to_string(), i["state"].clone()));
+                }
+            }
+        });
+        assert_eq!(
+            marks,
+            vec![
+                ("run".to_string(), json!("busy")),
+                ("wait".to_string(), json!("idle")),
+                ("ok".to_string(), json!("ok")),
+                ("oom".to_string(), json!("bad")),
+            ]
+        );
+    }
+
     /// The host's `ui/1` check (screens.rs at the pinned API): each known
-    /// node's required props, action names, list sizes, depth.
+    /// node's required props, action names, list sizes, depth, a card's
+    /// head buttons and menu rows.
     fn host_check(v: &Value, at: &str, depth: usize, problems: &mut Vec<String>) {
         assert!(depth <= 64, "{at}: too deep");
         let kind = v["type"]
@@ -833,13 +1255,15 @@ mod tests {
                 problems.push(format!("{at}: a {kind} needs {prop}"));
             }
         }
-        if let Some(a) = v.get("action").and_then(Value::as_str) {
-            let name = !a.is_empty()
+        let name_ok = |a: &str| {
+            !a.is_empty()
                 && a.len() <= 64
                 && !a.starts_with('.')
                 && a.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
-            if !name {
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        };
+        if let Some(a) = v.get("action").and_then(Value::as_str) {
+            if !name_ok(a) {
                 problems.push(format!("{at}: action {a:?}"));
             }
         }
@@ -853,9 +1277,40 @@ mod tests {
                 if !item["title"].is_string() {
                     problems.push(format!("{at}: a list item has a title"));
                 }
+                if let Some(s) = item.get("state") {
+                    assert!(
+                        ["busy", "idle", "warn", "ok", "bad"].contains(&s.as_str().unwrap()),
+                        "{at}: state {s}"
+                    );
+                }
                 for a in item["actions"].as_array().into_iter().flatten() {
                     host_check(a, &format!("{at}.a"), depth + 1, problems);
                 }
+            }
+            if let Some(m) = v.get("more") {
+                assert!(
+                    m["query"].is_string() && m["args"].is_object(),
+                    "{at}: more"
+                );
+            }
+        }
+        if kind == "card" {
+            for a in v["actions"].as_array().into_iter().flatten() {
+                host_check(a, &format!("{at}.actions"), depth + 1, problems);
+            }
+            for row in v["menu"].as_array().into_iter().flatten() {
+                if !row["label"].as_str().is_some_and(|l| !l.trim().is_empty()) {
+                    problems.push(format!("{at}.menu: a menu row has a label"));
+                }
+                if !row["action"].as_str().is_some_and(name_ok) {
+                    problems.push(format!("{at}.menu: action"));
+                }
+            }
+            for b in v["badges"].as_array().into_iter().flatten() {
+                assert!(b["text"].is_string(), "{at}: badge");
+            }
+            if let Some(st) = v.get("status") {
+                assert!(st["text"].is_string(), "{at}: status");
             }
         }
         if kind == "signin" {
@@ -996,18 +1451,13 @@ mod tests {
         let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
         for open in ids {
             for ui in [
-                Ui {
-                    open: Some(open.clone()),
-                    ..Ui::default()
-                },
+                Ui::default(),
                 Ui {
                     adding: true,
                     add_error: Some("That is not a host name.".into()),
                     confirm: Some((open.clone(), "1".into())),
-                    confirm_remove: Some("h0".into()),
+                    confirm_remove: Some(open.clone()),
                     message: Some("Connected to node-0.".into()),
-                    open: Some(open.clone()),
-                    more: 9,
                     editing: Some((open.clone(), "about".into(), NOW)),
                 },
             ] {
@@ -1041,7 +1491,7 @@ mod tests {
     #[test]
     fn several_heavy_hpcs_stay_within_the_hosts_limits() {
         // Sixteen HPCs, each with 500 running or waiting jobs, 500 finished
-        // ones and two full notes: the view still draws.
+        // ones and two full notes: the view still draws, every card open.
         let mut q = String::new();
         let mut f = String::new();
         for i in 0..500 {
@@ -1075,31 +1525,149 @@ mod tests {
                 ..Jobs::default()
             },
             about: About {
-                text: "x".repeat(32 << 10),
+                text: "x\n".repeat(16 << 10),
                 read_ms: Some(1),
                 ..About::default()
             },
             project: "y".repeat(32 << 10),
             ..Row::default()
         };
-        let rows: Vec<Row> = (0..16).map(heavy).collect();
-        for more in [0, 1, 3, 100] {
+        for n in [1, 2, 16] {
+            let rows: Vec<Row> = (0..n).map(heavy).collect();
             for editing in [None, Some(("here".to_string(), "about".to_string(), NOW))] {
                 let ui = Ui {
-                    more,
                     editing,
                     ..Ui::default()
                 };
-                let t = screen(&screen_with(rows.clone(), ui));
+                let s = screen_with(rows.clone(), ui);
+                let t = screen(&s);
                 check(&t);
+                let open = cards(&t).iter().filter(|c| c["collapsed"] == false).count();
+                assert_eq!(open, n, "own and connected with jobs open");
+                // The rest pages in, a page at a time, to the end.
+                for (hpc, list, total) in [("here", "queue", 500), ("here", "other", 500)] {
+                    let mut from = 0;
+                    let mut seen = 0;
+                    loop {
+                        let p = page(&s, &json!({"hpc": hpc, "list": list, "from": from}));
+                        seen += p["items"].as_array().unwrap().len();
+                        match p.get("more") {
+                            Some(m) => from = m["args"]["from"].as_u64().unwrap() as usize,
+                            None => break,
+                        }
+                    }
+                    assert_eq!(seen, total, "{list}");
+                }
             }
         }
+        let rows: Vec<Row> = (0..2).map(heavy).collect();
         let t = screen(&screen_with(rows, Ui::default()));
+        let mut lists = Vec::new();
+        walk(&t, &mut |v| {
+            if v["type"] == "list" {
+                lists.push((
+                    v["label"].as_str().unwrap_or("").to_string(),
+                    v["items"].as_array().unwrap().len(),
+                    v.get("more").is_some(),
+                ));
+            }
+        });
+        let labels: Vec<(String, usize, bool)> = vec![
+            (
+                "Slurm jobs · as of Jan 1, 12:00 am UTC".into(),
+                QUEUE_FIRST,
+                true,
+            ),
+            (String::new(), OTHER_FIRST, true),
+            (
+                "Slurm jobs · as of Jan 1, 12:00 am UTC".into(),
+                QUEUE_FIRST,
+                true,
+            ),
+            ("Finished · 500".into(), FINISHED_FIRST, true),
+        ];
+        assert_eq!(lists, labels);
+        // A long note shows its head; the rest is one quiet line away.
         let text = t.to_string();
+        assert!(text.contains("more lines"), "{}", &text[..2000]);
+    }
+
+    #[test]
+    fn long_notes_show_a_head_and_the_rest_behind_a_line() {
+        let long: String = (0..400)
+            .map(|i| format!("Line {i} of the note.\n"))
+            .collect();
+        let (head, rest) = note_parts(&long, NOTE_LINES, NOTE_HEAD);
+        assert_eq!(head.lines().count(), NOTE_LINES);
+        let (rest, n) = rest.unwrap();
+        assert_eq!(n, 400 - NOTE_LINES);
+        assert!(rest.starts_with(&format!("Line {NOTE_LINES} ")));
+        // One line of 20,000 characters: cut at a word, never mid-word.
+        let line = "word ".repeat(4000);
+        let (head, rest) = note_parts(&line, NOTE_LINES, NOTE_HEAD);
         assert!(
-            text.contains("450 more") && text.contains("Show more"),
-            "pages"
+            head.len() <= NOTE_HEAD + 4 && head.ends_with("word …"),
+            "{head}"
         );
+        assert!(rest.unwrap().0.starts_with("… word"));
+        // Never inside a code fence or an inline code span.
+        let fenced = format!("Run it:\n```\n{}```\nafter", "x\n".repeat(30));
+        let (head, rest) = note_parts(&fenced, NOTE_LINES, NOTE_HEAD);
+        assert!(head.ends_with("```") && !open_fence(&head));
+        assert!(rest.unwrap().0.starts_with("```\n"));
+        let ticks = format!("{} `a b c d` tail", "w ".repeat(598));
+        let cut = word_cut(&ticks, NOTE_HEAD);
+        assert_eq!(ticks[..cut].matches('`').count() % 2, 0);
+        // In the view: 16 HPCs with full notes keep each card short.
+        let row = |i: usize| Row {
+            id: format!("h{i}"),
+            name: format!("node-{i}"),
+            host: Some(format!("node-{i}")),
+            checked_ms: Some(1),
+            about: About {
+                text: long.clone(),
+                read_ms: Some(1),
+                ..About::default()
+            },
+            project: line.clone(),
+            ..Row::default()
+        };
+        let t = screen(&screen_with((0..16).map(row).collect(), Ui::default()));
+        check(&t);
+        assert!(t.to_string().contains("390 more lines"));
+        assert!(t.to_string().contains("The rest of this line"));
+        assert!(t.to_string().contains("The rest is in Edit."));
+    }
+
+    #[test]
+    fn long_names_and_lines_end_in_an_ellipsis() {
+        let name = "n".repeat(60);
+        let (queue, _) = parse_squeue(&format!(
+            "1|1|N/A|PENDING|{}|||N/A|0:00|4|8G|/home/u/proj|{name}\n",
+            "R".repeat(300)
+        ));
+        let row = Row {
+            id: "here".into(),
+            name: "x".repeat(80),
+            kind: Kind::Slurm,
+            jobs: Jobs {
+                queue_ms: Some(1),
+                queue,
+                ..Jobs::default()
+            },
+            ..Row::default()
+        };
+        let t = screen(&screen_with(vec![row], Ui::default()));
+        let c = &cards(&t)[0];
+        assert_eq!(c["title"].as_str().unwrap().chars().count(), NAME_MAX);
+        let mut item = Value::Null;
+        walk(&t, &mut |v| {
+            if v["type"] == "list" {
+                item = v["items"][0].clone();
+            }
+        });
+        assert!(item["title"].as_str().unwrap().ends_with('…'));
+        assert!(item["subtitle"].as_str().unwrap().chars().count() <= LINE_MAX);
     }
 
     #[test]
@@ -1115,7 +1683,7 @@ mod tests {
             at_ms: 0,
         }];
         let t = screen(&s);
-        assert_eq!(t["root"]["children"][0]["type"], "callout");
+        assert_eq!(t["root"]["children"][1]["type"], "callout");
         assert!(t
             .to_string()
             .contains("An agent asks to add gpu-cluster as “GPU nodes”"));

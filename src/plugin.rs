@@ -1087,11 +1087,8 @@ fn form_text(p: &Value, key: &str) -> String {
 /// Whether the host goes through another host decides how it connects,
 /// so a fresh resolve comes first.
 fn connect_soon(rt: &mut Runtime, hpc: &str) {
-    // Its section opens: ssh's question shows there.
-    if rt.ui.open.as_deref() != Some(hpc) {
-        rt.ui.open = Some(hpc.to_string());
-        rt.ui.more = 0;
-    }
+    // Its card is open while it signs in (the view keeps it so): ssh's
+    // question shows there.
     let live = rt.live(hpc);
     live.connect = None;
     live.problem = None;
@@ -1122,11 +1119,10 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
             .project
             .add(&form_text(p, "host"), &form_text(p, "name"), c.now)
         {
-            Ok(id) => {
+            Ok(_) => {
                 save_project(c.cx, &c.project);
                 rt.ui.adding = false;
                 rt.ui.add_error = None;
-                rt.ui.open = Some(id);
                 local_checks(c, rt, true);
             }
             Err(e) => rt.ui.add_error = Some(e),
@@ -1143,24 +1139,11 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
                 rt.logs.retain(|k, _| !k.starts_with(&prefix));
             }
         }
-        "open" => {
-            rt.ui.open = Some(hpc);
-            rt.ui.more = 0;
-            rt.ui.editing = None;
-        }
-        "more" => {
-            if rt.ui.open.as_deref() != Some(hpc.as_str()) {
-                rt.ui.open = Some(hpc);
-                rt.ui.more = 0;
-            }
-            rt.ui.more = (rt.ui.more + 1).min(3);
-        }
         "edit" => {
             let note = match payload_str(p, "note") {
                 "project" => "project",
                 _ => "about",
             };
-            rt.ui.open = Some(hpc.clone());
             // What they begin from: their Save replaces only that.
             if note == "about" {
                 let mut a = about(c.cx, &hpc);
@@ -1254,10 +1237,7 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
             if action == "accept" {
                 match r.ask {
                     Ask::Add { host, name } => match c.project.add(&host, &name, c.now) {
-                        Ok(id) => {
-                            rt.ui.open = Some(id);
-                            local_checks(c, rt, true);
-                        }
+                        Ok(_) => local_checks(c, rt, true),
                         Err(e) => rt.ui.message = Some(e),
                     },
                     Ask::Connect { hpc } => {
@@ -1311,8 +1291,18 @@ fn pick<'a>(rows: &'a [Row], key: Option<&str>) -> Result<&'a Row, String> {
     }
 }
 
-fn list_answer(c: &Ctx, rt: &mut Runtime) -> ToolResult {
-    let rows = rows(c, rt);
+fn list_answer(c: &Ctx, rt: &mut Runtime, args: &Value) -> ToolResult {
+    let mut rows = rows(c, rt);
+    let asked = args
+        .get("hpc")
+        .and_then(Value::as_str)
+        .filter(|h| !h.trim().is_empty());
+    if let Some(h) = asked {
+        match pick(&rows, Some(h)) {
+            Ok(r) => rows = vec![r.clone()],
+            Err(e) => return ToolResult::error(e),
+        }
+    }
     let with: Vec<(Row, Option<String>)> = rows
         .into_iter()
         .map(|r| {
@@ -1320,7 +1310,7 @@ fn list_answer(c: &Ctx, rt: &mut Runtime) -> ToolResult {
             (r, path)
         })
         .collect();
-    ToolResult::text(agent::list_text(&with, c.now))
+    ToolResult::text(agent::list_text(&with, c.now, asked.is_some()))
 }
 
 fn jobs_answer(c: &Ctx, rt: &mut Runtime, args: &Value, note: &str) -> ToolResult {
@@ -1411,7 +1401,7 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
                     "Still checking the connections; call hpc_list again in a few seconds.",
                 );
             }
-            list_answer(c, rt)
+            list_answer(c, rt, args)
         }
         "hpc_note" => {
             let rows = rows(c, rt);
@@ -1660,7 +1650,7 @@ impl Plugin for HpcPlugin {
         let mut rt = runtime(&cx);
         settle(&mut c, &mut rt);
         let answer = match (name, rt.waits.remove(job)) {
-            ("hpc_list", _) => list_answer(&c, &mut rt),
+            ("hpc_list", args) => list_answer(&c, &mut rt, &args.unwrap_or(Value::Null)),
             ("slurm_jobs", Some(args)) => jobs_answer(&c, &mut rt, &args, ""),
             // The call's arguments were not kept (the state was full):
             // answering for another HPC would mislead.
@@ -1684,6 +1674,17 @@ impl Plugin for HpcPlugin {
         let tree = render_view(&mut c, &mut rt);
         save_runtime(&cx, &mut rt);
         Ok(tree)
+    }
+
+    /// A long list's next page.
+    fn query(cx: Context, name: &str, args: Value) -> Result<Value, String> {
+        if name != "jobs" {
+            return Err(format!("no such query {name}"));
+        }
+        let c = ctx(&cx);
+        let mut rt = runtime(&cx);
+        let s = screen_of(&c, &mut rt, c.now);
+        Ok(view::page(&s, &args))
     }
 
     fn on_action(

@@ -30,8 +30,10 @@ pub fn tools() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "hpc_list",
-            "The HPCs this project may use for compute: for each, whether it is connected, the ssh command that uses the open connection, and its two notes (about the HPC, shared by every project that uses it; and how this project uses it).",
-            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            "The HPCs this project may use for compute: for each, whether it is connected, the ssh command that uses the open connection, and its two notes (about the HPC, shared by every project that uses it; and how this project uses it). Long notes are cut; with hpc, that one HPC with its notes whole.",
+            json!({"type": "object", "properties": {
+                "hpc": {"type": "string", "description": "The HPC's name or host: only that one, its notes whole"},
+            }, "additionalProperties": false}),
         ),
         ToolDef::new(
             "hpc_note",
@@ -133,17 +135,45 @@ pub fn command(row: &Row, path: &str) -> Option<String> {
     Some(crate::ssh::agent_command(m, path, host))
 }
 
-fn note_block(title: &str, text: &str) -> String {
+/// Bytes all notes of an `hpc_list` answer carry together; one HPC asked
+/// by name gets its notes whole.
+pub const LIST_NOTES: usize = 24 << 10;
+/// The fewest bytes a note carries when many share them.
+const LIST_NOTE_LEAST: usize = 1 << 10;
+
+/// A note, cut to `max` bytes (None: whole) with what was left out and
+/// how to get it.
+fn note_block(title: &str, text: &str, max: Option<usize>, name: &str) -> String {
     let t = text.trim();
     if t.is_empty() {
-        format!("{title}: (empty)\n")
-    } else {
-        format!("{title}:\n{t}\n")
+        return format!("{title}: (empty)\n");
+    }
+    match max.map(|m| crate::view::note_parts(t, usize::MAX, m)) {
+        Some((head, Some((_, more)))) => {
+            let left = if more == 1 {
+                "the rest of a long line".to_string()
+            } else {
+                format!("{more} more lines")
+            };
+            format!(
+                "{title}:\n{head}\n(cut here: {left}; hpc_list with hpc \"{name}\" gives this note whole)\n"
+            )
+        }
+        _ => format!("{title}:\n{t}\n"),
     }
 }
 
 /// `hpc_list`'s answer. `paths` gives each connected row's socket.
-pub fn list_text(rows: &[(Row, Option<String>)], now: u64) -> String {
+/// `whole`: one HPC asked by name, its notes whole.
+pub fn list_text(rows: &[(Row, Option<String>)], now: u64, whole: bool) -> String {
+    let notes = rows
+        .iter()
+        .map(|(r, _)| {
+            usize::from(!r.about.shown().trim().is_empty())
+                + usize::from(!r.project.trim().is_empty())
+        })
+        .sum::<usize>();
+    let max = (!whole).then(|| (LIST_NOTES / notes.max(1)).max(LIST_NOTE_LEAST));
     if rows.is_empty() {
         return "This project lists no HPCs. To use one, ask the user with hpc_add (it only asks)."
             .into();
@@ -183,8 +213,8 @@ pub fn list_text(rows: &[(Row, Option<String>)], now: u64) -> String {
             about.push_str(&format!("; read {}", when(row, now, t)));
         }
         about.push(')');
-        out.push_str(&note_block(&about, &row.about.shown()));
-        out.push_str(&note_block("In this project", &row.project));
+        out.push_str(&note_block(&about, &row.about.shown(), max, &row.name));
+        out.push_str(&note_block("In this project", &row.project, max, &row.name));
     }
     out.push_str("\nAdd what the next chat should know with hpc_note.");
     out
@@ -199,7 +229,10 @@ fn lines<T>(items: &[&T], f: impl Fn(&T) -> String) -> String {
         .map(|i| format!("- {}\n", f(i)))
         .collect();
     if items.len() > LINES_SHOWN {
-        out.push_str(&format!("- and {} more\n", items.len() - LINES_SHOWN));
+        out.push_str(&format!(
+            "- and {} more, not listed here (slurm_jobs with job gives any one in full; squeue or sacct in your terminal lists them all)\n",
+            items.len() - LINES_SHOWN
+        ));
     }
     out
 }
@@ -433,7 +466,7 @@ mod tests {
                 (row, p)
             })
             .collect();
-        let t = list_text(&with_paths, 0);
+        let t = list_text(&with_paths, 0, false);
         assert!(t.contains(
             "ssh: ssh -S ~/.ssh/chpc-abc -o ControlMaster=no -o BatchMode=yes -o ProxyCommand=false gpu-cluster"
         ));
@@ -463,5 +496,47 @@ mod tests {
             ..r
         };
         assert!(jobs_text(&none, 0, "x", "/w", "Reading now.").contains("not been read yet"));
+    }
+
+    #[test]
+    fn answers_stay_bounded_and_say_what_was_left_out() {
+        let note: String = (0..2000)
+            .map(|i| format!("Line {i} of the note.\n"))
+            .collect();
+        let many: Vec<(Row, Option<String>)> = (0..crate::model::HPCS_MAX)
+            .map(|i| {
+                let row = Row {
+                    id: format!("h{i}"),
+                    name: format!("node-{i}"),
+                    host: Some(format!("node-{i}")),
+                    checked_ms: Some(0),
+                    about: crate::notes::About {
+                        text: note.clone(),
+                        ..crate::notes::About::default()
+                    },
+                    project: note.clone(),
+                    ..Row::default()
+                };
+                (row, None)
+            })
+            .collect();
+        let t = list_text(&many, 0, false);
+        assert!(t.len() < LIST_NOTES + (16 << 10), "{} bytes", t.len());
+        assert!(t.contains("more lines; hpc_list with hpc \"node-3\" gives this note whole"));
+        let one = list_text(&many[3..4], 0, true);
+        assert!(one.contains("Line 1999 of the note.") && !one.contains("cut here"));
+        let mut q = String::new();
+        for i in 0..500 {
+            q.push_str(&format!(
+                "{i}|{i}|N/A|PENDING|Resources|||N/A|0:00|4|8G|/w/p|job-{i}\n"
+            ));
+        }
+        let mut r = rows().remove(0);
+        r.jobs.queue = crate::slurm::parse_squeue(&q).0;
+        let t = jobs_text(&r, 0, "2026-12-09", "/w/p", "");
+        assert!(t.len() < 16 << 10, "{} bytes", t.len());
+        assert!(t.contains(
+            "- and 440 more, not listed here (slurm_jobs with job gives any one in full"
+        ));
     }
 }
