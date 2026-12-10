@@ -1,0 +1,430 @@
+//! What agents read: the paragraph at the start of a chat, the tools'
+//! definitions, the hook line and every tool's answer text. Pure.
+
+use chimaera_plugin_api::serde_json::{json, Value};
+use chimaera_plugin_api::ToolDef;
+
+use crate::slurm::{finished_line, inside, status_line, FinishedJob, QueueJob};
+use crate::ssh::Master;
+use crate::util::{ago, duration};
+use crate::view::{state_words, Row};
+
+/// The paragraph agents get where the plugin is on. Its first sentence
+/// names the tool to call first (Codex shows about 160 characters).
+pub const INSTRUCTIONS: &str = "Call hpc_list first: it gives the HPCs (clusters and servers) this project may use for compute, their notes, and for a connected one the ssh command that uses the open connection. \
+Use your own terminal for everything you do on an HPC; nothing here runs work for you. \
+Follow the rules in each HPC's notes. \
+When you learn something the next chat would need (a refused partition, a memory limit, which account to charge, where results go), write it down with hpc_note. \
+slurm_jobs shows the Slurm jobs there. \
+To use another HPC or a closed connection, ask the user with hpc_add or hpc_connect; never type a password or a code for them.";
+
+pub const TOOLS: [&str; 5] = [
+    "hpc_list",
+    "hpc_note",
+    "slurm_jobs",
+    "hpc_add",
+    "hpc_connect",
+];
+
+pub fn tools() -> Vec<ToolDef> {
+    vec![
+        ToolDef::new(
+            "hpc_list",
+            "The HPCs this project may use for compute: for each, whether it is connected, the ssh command that uses the open connection, and its two notes (about the HPC, shared by every project that uses it; and how this project uses it).",
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        ),
+        ToolDef::new(
+            "hpc_note",
+            "Add one dated line to an HPC's notes, for the next chat: about the HPC itself (accounts, partitions, limits, how to copy data; shared by every project that uses it) or about this project's use of it (its account, where its inputs and results go).",
+            json!({
+                "type": "object",
+                "required": ["hpc", "about", "text"],
+                "properties": {
+                    "hpc": {"type": "string", "description": "The HPC's name or host, as hpc_list gives it"},
+                    "about": {"type": "string", "enum": ["hpc", "project"], "description": "hpc: the shared note about the HPC; project: this project's note"},
+                    "text": {"type": "string", "description": "One line, under 500 characters"},
+                },
+                "additionalProperties": false,
+            }),
+        ),
+        ToolDef::new(
+            "slurm_jobs",
+            "The user's Slurm jobs on one of this project's HPCs: running and waiting (with a plain status), and those that finished in the last two days with what they used. Read at most once a minute; the answer says how old it is. With job, that one job in full.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "hpc": {"type": "string", "description": "The HPC's name or host; default: the one this project runs on, else the only one"},
+                    "job": {"type": "string", "description": "A Slurm job id, for that job in full"},
+                },
+                "additionalProperties": false,
+            }),
+        ),
+        ToolDef::new(
+            "hpc_add",
+            "Ask the user to add an HPC to this project's list. Only asks: the user accepts or declines in the HPC view, which opens beside this chat.",
+            json!({
+                "type": "object",
+                "required": ["host"],
+                "properties": {
+                    "host": {"type": "string", "description": "An alias from the user's ssh config, or user@host"},
+                    "name": {"type": "string", "description": "A short name to show (optional)"},
+                    "why": {"type": "string", "description": "One sentence the user reads: what this project would use it for"},
+                },
+                "additionalProperties": false,
+            }),
+        ),
+        ToolDef::new(
+            "hpc_connect",
+            "Ask the user to connect one of this project's HPCs. Only asks: the user signs in themselves; you never see a password. If it is connected already, answers with the ssh command.",
+            json!({
+                "type": "object",
+                "required": ["hpc"],
+                "properties": {
+                    "hpc": {"type": "string", "description": "The HPC's name or host, as hpc_list gives it"},
+                    "why": {"type": "string", "description": "One sentence the user reads (optional)"},
+                },
+                "additionalProperties": false,
+            }),
+        ),
+    ]
+}
+
+/// The one line a starting session gets; none when the list is empty.
+pub fn hook_line(rows: &[Row]) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+    let each: Vec<String> = rows
+        .iter()
+        .map(|r| match state_words(r) {
+            "checking" => r.name.clone(),
+            words => format!("{} ({words})", r.name),
+        })
+        .collect();
+    Some(format!(
+        "HPCs this project may use: {}. Call hpc_list for their notes and ssh commands.",
+        each.join(", ")
+    ))
+}
+
+/// How an agent reaches a connected HPC.
+pub fn command(row: &Row, path: &str) -> Option<String> {
+    let host = row.host.as_deref()?;
+    let m = row.master?;
+    Some(crate::ssh::agent_command(m, path, host))
+}
+
+fn note_block(title: &str, text: &str) -> String {
+    let t = text.trim();
+    if t.is_empty() {
+        format!("{title}: (empty)\n")
+    } else {
+        format!("{title}:\n{t}\n")
+    }
+}
+
+/// `hpc_list`'s answer. `paths` gives each connected row's socket.
+pub fn list_text(rows: &[(Row, Option<String>)], now: u64) -> String {
+    if rows.is_empty() {
+        return "This project lists no HPCs. To use one, ask the user with hpc_add (it only asks)."
+            .into();
+    }
+    let mut out = format!("HPCs this project may use ({}):\n", rows.len());
+    for (row, path) in rows {
+        let kind = row.kind.words();
+        let kind = if kind.is_empty() {
+            String::new()
+        } else {
+            format!(" · {kind}")
+        };
+        out.push_str(&format!("\n## {}{kind} · {}\n", row.name, state_words(row)));
+        if row.own() {
+            out.push_str("This project runs here: run Slurm commands directly in your terminal.\n");
+        } else if let (Some(path), Some(cmd)) =
+            (path, path.as_deref().and_then(|p| command(row, p)))
+        {
+            out.push_str(&format!("ssh: {cmd}\n"));
+            if row.master != Some(Master::User) {
+                out.push_str(&format!(
+                    "For scp or rsync, use the same socket: scp -o ControlPath={path} … or rsync -e \"ssh -S {path}\" …\n"
+                ));
+            }
+        } else {
+            out.push_str(&format!(
+                "Not connected: there is no command for it. Ask the user to connect it with hpc_connect (host {}).\n",
+                row.host.as_deref().unwrap_or("")
+            ));
+        }
+        let mut about = String::from("About this HPC (shared by every project that uses it");
+        if let Some(t) = row.about.read_ms {
+            about.push_str(&format!("; read {}", ago(now, t)));
+        }
+        about.push(')');
+        out.push_str(&note_block(&about, &row.about.shown()));
+        out.push_str(&note_block("In this project", &row.project));
+    }
+    out.push_str("\nAdd what the next chat should know with hpc_note.");
+    out
+}
+
+const LINES_SHOWN: usize = 60;
+
+fn lines<T>(items: &[&T], f: impl Fn(&T) -> String) -> String {
+    let mut out: String = items
+        .iter()
+        .take(LINES_SHOWN)
+        .map(|i| format!("- {}\n", f(i)))
+        .collect();
+    if items.len() > LINES_SHOWN {
+        out.push_str(&format!("- and {} more\n", items.len() - LINES_SHOWN));
+    }
+    out
+}
+
+fn qline(j: &QueueJob, today: &str) -> String {
+    format!("{} ({}): {}", j.name, j.id, status_line(j, today))
+}
+
+fn fline(j: &FinishedJob) -> String {
+    format!("{} ({}): {}", j.name, j.id, finished_line(j))
+}
+
+/// `slurm_jobs`'s answer for one HPC.
+pub fn jobs_text(row: &Row, now: u64, today: &str, workspace: &str, fresh_note: &str) -> String {
+    let j = &row.jobs;
+    let Some(read) = j.queue_ms else {
+        return format!(
+            "{}'s Slurm jobs have not been read yet. {fresh_note}",
+            row.name
+        );
+    };
+    let mut out = format!("Slurm jobs on {} (as of {}", row.name, ago(now, read));
+    if !row.readable() {
+        out.push_str("; not connected now, so this is the last answer");
+    }
+    out.push_str(").\n");
+    if !fresh_note.is_empty() {
+        out.push_str(fresh_note);
+        out.push('\n');
+    }
+    if let Some(p) = &j.problem {
+        out.push_str(&format!("Slurm said: {p}\n"));
+    }
+    let mine = |d: &str| !row.own() || inside(d, workspace);
+    let (qh, qo): (Vec<&QueueJob>, Vec<&QueueJob>) = j.queue.iter().partition(|q| mine(&q.workdir));
+    let (fh, fo): (Vec<&FinishedJob>, Vec<&FinishedJob>) =
+        j.finished.iter().partition(|f| mine(&f.workdir));
+    let label = if row.own() {
+        " (in this project's folder)"
+    } else {
+        ""
+    };
+    out.push_str(&format!("\nRunning and waiting{label}:\n"));
+    if qh.is_empty() {
+        out.push_str("- none\n");
+    } else {
+        out.push_str(&lines(&qh, |q| qline(q, today)));
+    }
+    if j.accounting_off {
+        out.push_str("\nThis cluster keeps no record of finished jobs.\n");
+    } else {
+        out.push_str(&format!("\nFinished in the last two days{label}:\n"));
+        if fh.is_empty() {
+            out.push_str("- none\n");
+        } else {
+            out.push_str(&lines(&fh, fline));
+        }
+    }
+    if !qo.is_empty() || !fo.is_empty() {
+        out.push_str("\nThe user's other jobs here:\n");
+        out.push_str(&lines(&qo, |q| qline(q, today)));
+        out.push_str(&lines(&fo, fline));
+    }
+    out.push_str(
+        "\nCancel with scancel in your own terminal if you must; the user has a Cancel button.",
+    );
+    out
+}
+
+/// `slurm_jobs {job}`: that job in full, from the same answer.
+pub fn job_text(row: &Row, id: &str, now: u64, today: &str) -> String {
+    let j = &row.jobs;
+    let age = j
+        .queue_ms
+        .map(|t| format!(" (as of {})", ago(now, t)))
+        .unwrap_or_default();
+    let log = row
+        .logs
+        .get(id)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("Log: {p}\n"))
+        .unwrap_or_default();
+    if let Some(q) = j.queue.iter().find(|q| q.id == id) {
+        let mut out = format!(
+            "{} ({}) on {}{age}\n{}\n",
+            q.name,
+            q.id,
+            row.name,
+            status_line(q, today)
+        );
+        out.push_str(&format!("State: {}\n", q.state));
+        if !q.cpus.is_empty() {
+            out.push_str(&format!("Asked for: {} CPUs · {} memory\n", q.cpus, q.mem));
+        }
+        if let Some(s) = crate::util::slurm_clock(&q.start, today) {
+            out.push_str(&format!("Start: {s} (cluster clock)\n"));
+        }
+        if !q.workdir.is_empty() {
+            out.push_str(&format!("Folder: {}\n", q.workdir));
+        }
+        out.push_str(&log);
+        out.push_str("What it used is known once it ends.");
+        return out;
+    }
+    if let Some(f) = j.finished.iter().find(|f| f.id == id) {
+        let mut out = format!(
+            "{} ({}) on {}{age}\n{}\n",
+            f.name,
+            f.id,
+            row.name,
+            finished_line(f)
+        );
+        out.push_str(&format!("State: {} · exit {}\n", f.state, f.exit));
+        if let Some(el) = f.elapsed_s {
+            out.push_str(&format!("Ran: {}\n", duration(el)));
+        }
+        if let Some(u) = crate::slurm::usage(f) {
+            out.push_str(&format!("{}\n", capitalize(&u)));
+        }
+        if !f.end.is_empty() {
+            out.push_str(&format!("Ended: {} (cluster clock)\n", f.end));
+        }
+        if !f.workdir.is_empty() {
+            out.push_str(&format!("Folder: {}\n", f.workdir));
+        }
+        out.push_str(&log);
+        return out.trim_end().to_string();
+    }
+    format!(
+        "Job {id} is not among the user's jobs on {} that are running, waiting or finished in the last two days{age}.",
+        row.name
+    )
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Parse `hpc_note`'s `about`.
+pub fn about_arg(args: &Value) -> Result<bool, String> {
+    match args.get("about").and_then(Value::as_str) {
+        Some("hpc") => Ok(true),
+        Some("project") => Ok(false),
+        _ => Err("about must be \"hpc\" (the shared note about the HPC) or \"project\" (this project's note).".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Jobs, Kind};
+    use crate::slurm::{parse_sacct, parse_squeue};
+
+    #[test]
+    fn the_paragraph_leads_with_the_first_tool() {
+        assert!(INSTRUCTIONS.len() < 1000, "{}", INSTRUCTIONS.len());
+        let opening: String = INSTRUCTIONS.chars().take(160).collect();
+        assert!(opening.contains("hpc_list"));
+        assert!(!INSTRUCTIONS.to_lowercase().contains("remote"));
+        let names: Vec<String> = tools().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, TOOLS);
+        for t in tools() {
+            let schema: Value = chimaera_plugin_api::serde_json::from_str(&t.input_schema).unwrap();
+            assert_eq!(schema["type"], "object");
+            assert!(t.description.len() < 2048);
+        }
+    }
+
+    fn rows() -> Vec<Row> {
+        let (queue, _) =
+            parse_squeue("7|7|N/A|RUNNING|None|node-1|10:00|N/A|1:00|2|4G|/w/p|train\n");
+        vec![
+            Row {
+                id: "here".into(),
+                name: "alpha".into(),
+                kind: Kind::Slurm,
+                jobs: Jobs {
+                    queue_ms: Some(0),
+                    queue,
+                    ..Jobs::default()
+                },
+                ..Row::default()
+            },
+            Row {
+                id: "gpu".into(),
+                name: "gpu-cluster".into(),
+                host: Some("gpu-cluster".into()),
+                kind: Kind::Slurm,
+                checked: true,
+                master: Some(Master::Own),
+                project: "Account: lab-gpu".into(),
+                ..Row::default()
+            },
+            Row {
+                id: "srv".into(),
+                name: "node-12".into(),
+                host: Some("me@node-12".into()),
+                checked: true,
+                ..Row::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn hook_and_list() {
+        assert_eq!(hook_line(&[]), None);
+        let r = rows();
+        assert_eq!(
+            hook_line(&r).unwrap(),
+            "HPCs this project may use: alpha (this project runs here), gpu-cluster (connected), node-12 (not connected). Call hpc_list for their notes and ssh commands."
+        );
+        let with_paths: Vec<(Row, Option<String>)> = r
+            .into_iter()
+            .map(|row| {
+                let p = row.master.map(|_| "~/.ssh/chimaera-hpc-abc".to_string());
+                (row, p)
+            })
+            .collect();
+        let t = list_text(&with_paths, 0);
+        assert!(t.contains(
+            "ssh: ssh -S ~/.ssh/chimaera-hpc-abc -o ControlMaster=no -o BatchMode=yes gpu-cluster"
+        ));
+        assert!(t.contains("Account: lab-gpu"));
+        assert!(t.contains("Not connected: there is no command for it"));
+        assert!(t.contains("run Slurm commands directly"));
+        assert!(!t.to_lowercase().contains("remote"));
+    }
+
+    #[test]
+    fn jobs_answers() {
+        let mut r = rows().remove(0);
+        r.jobs.finished = parse_sacct("8|TIMEOUT|0:0|01:00:00|00:30:00|2|4G||1|2026-12-08T10:00:00|/elsewhere|old\n8.batch|TIMEOUT|0:0|01:00:00|00:30:00|2||2G|1|x||batch\n").jobs;
+        let t = jobs_text(&r, 120_000, "2026-12-09", "/w/p", "");
+        assert!(t.contains("as of 2 min ago"), "{t}");
+        assert!(t.contains("train (7): Running on node-1 · 10 min left"));
+        assert!(t.contains("The user's other jobs here:\n- old (8): Ran out of time · ran 1 h · used 2 of 4 GB · 0.5 of 2 CPUs"), "{t}");
+        let one = job_text(&r, "8", 120_000, "2026-12-09");
+        assert!(one.contains("State: TIMEOUT · exit 0:0"));
+        assert!(one.contains("Used 2 of 4 GB"));
+        assert!(job_text(&r, "99", 0, "x").contains("is not among"));
+        let none = Row {
+            jobs: Jobs::default(),
+            ..r
+        };
+        assert!(jobs_text(&none, 0, "x", "/w", "Reading now.").contains("not been read yet"));
+    }
+}

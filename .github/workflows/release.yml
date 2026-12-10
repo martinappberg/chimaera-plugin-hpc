@@ -1,0 +1,132 @@
+# A tag `vX.Y.Z` builds the component and publishes a GitHub release carrying
+# plugin.wasm, plugin.toml and SHA256SUMS — the three files a Chimaera daemon
+# installs from (`chimaera plugin add owner/repo`, the Plugins tab, or the
+# daemon's own plugins.lock). The tag, Cargo.toml and plugin.toml must agree.
+# Run by hand (workflow_dispatch) instead, it releases plugin.toml's version and
+# creates that tag at the commit it built; it refuses a version already tagged.
+#
+# Two jobs. `build` runs the build (third-party crates and build scripts)
+# with read-only contents and no token left in the checkout. `publish` gets
+# the files as an artifact, checks their sha256s against the ones `build`
+# computed (and the SHA256SUMS it wrote), signs ONE GitHub artifact
+# attestation (SLSA build provenance) whose subjects are both plugin.wasm and
+# plugin.toml, and publishes exactly those files. Only `publish` can write.
+#
+# Chimaera's plugin-lock bot lets a privileged plugin's release whose
+# manifest changes nothing but its words land without a manual review only
+# when `gh attestation verify` finds that attestation, made by this
+# repository's .github/workflows/release.yml at the release's tag or on
+# main, from the commit the tag points to, and that commit is on main. A
+# release run by hand on main counts too: the attestation is bound to the
+# tagged commit, which is the commit this run builds and tags. It proves the
+# files were built here from a commit on main, not that anyone reviewed the
+# commit: whoever can push to main and release ships to Chimaera's users
+# without a second look. Give this repository rulesets that keep a `v*` tag
+# from being moved or deleted and main from being force-pushed or deleted;
+# who may create a `v*` tag need not be restricted (this run creates its own):
+# Chimaera's checks (the tagged commit is on main, the signer is this
+# workflow at that tag or on main, both files in one attestation) are what
+# stop a tag on a side commit.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+# Nothing by default: each job names what it needs.
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.versions.outputs.tag }}
+      sums: ${{ steps.build.outputs.sums }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml pins the channel and the wasm32-wasip2 target.
+      - run: rustup show
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - name: versions agree
+        id: versions
+        run: |
+          set -euo pipefail
+          crate="$(cargo pkgid | sed 's/.*[#@]//')"
+          manifest="$(grep -E '^version *= *"' plugin.toml | head -1 | cut -d'"' -f2)"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            tag="$manifest"
+            if git ls-remote --exit-code --tags origin "refs/tags/v$tag" >/dev/null; then
+              echo "v$tag is already tagged; bump the version to release again" >&2
+              exit 1
+            fi
+          else
+            tag="${GITHUB_REF_NAME#v}"
+          fi
+          if [ "$tag" != "$crate" ] || [ "$tag" != "$manifest" ]; then
+            echo "tag v$tag, Cargo.toml $crate and plugin.toml $manifest must agree" >&2
+            exit 1
+          fi
+          echo "tag=v$tag" >> "$GITHUB_OUTPUT"
+      - name: build the component
+        id: build
+        run: |
+          set -euo pipefail
+          cargo build --release --target wasm32-wasip2 --locked
+          mkdir -p dist
+          cp target/wasm32-wasip2/release/*.wasm dist/plugin.wasm
+          cp plugin.toml dist/plugin.toml
+          (cd dist && sha256sum plugin.wasm plugin.toml > SHA256SUMS && cat SHA256SUMS)
+          # The publish job checks what it receives against these.
+          echo "sums=$(base64 -w0 dist/SHA256SUMS)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            dist/plugin.wasm
+            dist/plugin.toml
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the release and its tag
+      id-token: write # the attestation's signing certificate
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      # What is attested and published is exactly what the build job hashed:
+      # the same SHA256SUMS, and both files matching it, nothing else.
+      - name: the files are the build's
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          set -euo pipefail
+          cd dist
+          printf '%s' "$SUMS" | base64 -d > "$RUNNER_TEMP/expected"
+          cmp "$RUNNER_TEMP/expected" SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+          [ "$(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ')" = "SHA256SUMS plugin.toml plugin.wasm " ]
+      - name: attest plugin.wasm and plugin.toml (one attestation, both subjects)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/plugin.wasm
+            dist/plugin.toml
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/plugin.wasm dist/plugin.toml dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes "plugin.wasm (wasm32-wasip2), plugin.toml and SHA256SUMS for Chimaera. Install: chimaera plugin add ${GITHUB_REPOSITORY}"
