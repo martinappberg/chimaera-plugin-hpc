@@ -26,8 +26,11 @@ pub const APP_PATTERN: &str = "~/.chimaera/cm/%C";
 /// on this machine. Short: a socket path is at most about 104 bytes, and
 /// ssh adds a 17-character temporary suffix while it makes one.
 pub const OWN_PATTERN: &str = "~/.ssh/chpc-%C";
-/// How long a master this plugin opened stays after its last use.
-pub const PERSIST: &str = "2h";
+/// A master this plugin opened stays until the user clicks Disconnect (or
+/// the network drops it): on a cluster with two-factor sign-in, an idle
+/// timeout means signing in again after a quiet afternoon (the maintainer's
+/// choice, 2026-12-10).
+pub const PERSIST: &str = "yes";
 
 /// The three places a master may be, in the order they are checked.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
