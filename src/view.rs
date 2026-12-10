@@ -9,8 +9,9 @@
 //! - a note shows its first [`NOTE_LINES`] lines (at most [`NOTE_HEAD`]
 //!   bytes) and the rest behind a quiet "N more lines"; all notes of the
 //!   view share [`NOTES_SHOWN`] bytes, past which the rest is in Edit;
-//! - running and waiting jobs show [`QUEUE_FIRST`] rows, finished ones
-//!   [`FINISHED_FIRST`], the user's other jobs [`OTHER_FIRST`], the rest a
+//! - running and waiting jobs show [`QUEUE_FIRST`] rows, finished ones not
+//!   seen yet [`FINISHED_FIRST`] (seen ones as many behind one closed
+//!   line), the user's other jobs [`OTHER_FIRST`], the rest a
 //!   page of [`PAGE`] at a time through the `jobs` query; when all lists
 //!   together would pass [`ROWS_SHOWN`], each starts at a few rows;
 //! - with more than [`OPEN_MOST`] HPCs, only the one this project runs on
@@ -26,6 +27,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
+use crate::logs::{self, Tails, What};
 use crate::model::{Ask, Connecting, Found, Jobs, Kind, Request, Ui};
 use crate::notes::About;
 use crate::slurm::{finished_line, inside, status_line, FinishedJob, QueueJob};
@@ -84,6 +86,12 @@ pub struct Row {
     pub project: String,
     pub jobs: Jobs,
     pub logs: BTreeMap<String, Found>,
+    /// The ends of logs read (`output:logs/<id>.json`).
+    pub tails: Tails,
+    /// The job whose log is open in this card.
+    pub log_open: Option<String>,
+    /// That log is being found or read now.
+    pub log_busy: bool,
     pub terminal: String,
     pub problem: Option<String>,
     pub detail: Option<String>,
@@ -566,24 +574,195 @@ fn notes(row: &Row, s: &Screen, max: usize) -> Vec<Value> {
     out
 }
 
-/// The log of a job, when there is one to show or one can be looked up
-/// now (looking up needs Slurm, so a closed connection offers none).
-fn log_button(row: &Row, id: &str, workspace: &str) -> Option<Value> {
-    Some(match row.logs.get(id) {
-        Some(f) if f.path.is_empty() => quiet("no log known"),
-        Some(f) if f.guess => json!({"type": "button", "label": "Copy likely log path",
-            "action": "copy", "payload": {"text": f.path}, "size": "small",
-            "title": format!("A guess: Slurm no longer knows this job. {}", f.path)}),
-        Some(f) if row.own() && inside(&f.path, workspace) => {
-            let rel = f.path[workspace.trim_end_matches('/').len()..].trim_start_matches('/');
-            json!({"type": "button", "label": "Log", "action": "open-file",
-                "payload": {"file": rel}, "size": "small"})
+/// A job's Log: opens the end of its log under the row (and closes it).
+/// Reading needs Slurm and the HPC, so a closed connection offers none.
+fn log_button(row: &Row, id: &str) -> Option<Value> {
+    if row.log_open.as_deref() == Some(id) {
+        return Some(small("Hide log", "log-close", json!({"hpc": row.id})));
+    }
+    row.readable()
+        .then(|| small("Log", "log", json!({"hpc": row.id, "job": id})))
+}
+
+/// Bytes of log text one view draws, shared by the cards with a log open
+/// (a tree is refused past 256 KiB).
+const LOG_VIEW_BYTES: usize = 96 << 10;
+
+/// Characters of a log's path in its head line (the start gives way: the
+/// file's name is what tells logs apart). The full path is Copy path's tip.
+const LOG_PATH_MAX: usize = 48;
+
+/// A fence no line of `text` can close: longer than its longest run of
+/// backticks.
+fn fenced(text: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for ch in text.chars() {
+        run = if ch == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}text\n{text}\n{fence}")
+}
+
+/// `…` and the end of `text`, at most `max` characters.
+fn short_start(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(text.chars().skip(n - (max - 1)));
+    out
+}
+
+/// The end of a job's log, under its row: a quiet head (where, when, and
+/// Refresh, Copy path, Open file, Close), then each file's last lines in a
+/// fenced block, or plainly why there are none. `budget`: bytes of log
+/// text this block may draw (the tree's cap is shared by every card).
+fn log_block(row: &Row, s: &Screen, job: &str, budget: usize) -> Value {
+    let found = row.logs.get(job).filter(|f| !f.path.is_empty());
+    let tail = row.tails.get(job);
+    let p = json!({"hpc": row.id, "job": job});
+    let mut head_text = match found {
+        Some(f) => short_start(&f.path, LOG_PATH_MAX),
+        None => format!("Job {job}"),
+    };
+    if row.log_busy {
+        head_text.push_str(" · reading…");
+    } else if let Some(t) = tail {
+        head_text.push_str(&format!(" · as of {}", row.clock(s.now, t.at)));
+    }
+    let mut head = vec![json!({"type": "text", "text": head_text, "size": "small",
+        "tone": "neutral", "mono": found.is_some()})];
+    if row.readable() && !row.log_busy {
+        head.push(small("Refresh", "log-refresh", p.clone()));
+    }
+    if let Some(f) = found {
+        let all = if f.err.is_empty() {
+            f.path.clone()
+        } else {
+            format!("{}\n{}", f.path, f.err)
+        };
+        head.push(
+            json!({"type": "button", "label": "Copy path", "action": "copy",
+            "payload": {"text": all}, "title": f.path, "size": "small"}),
+        );
+        // Open file: on this machine, inside the project, and there.
+        let there = tail
+            .and_then(|t| t.files.first())
+            .is_some_and(|t| matches!(t.what, What::Text | What::Empty));
+        if row.own() && there && inside(&f.path, &s.workspace) {
+            let rel = f.path[s.workspace.trim_end_matches('/').len()..].trim_start_matches('/');
+            head.push(
+                json!({"type": "button", "label": "Open file", "action": "open-file",
+                "payload": {"file": rel}, "size": "small"}),
+            );
         }
-        Some(f) => json!({"type": "button", "label": "Copy log path", "action": "copy",
-            "payload": {"text": f.path}, "title": f.path, "size": "small"}),
-        None if row.readable() => small("Log", "log", json!({"hpc": row.id, "job": id})),
-        None => return None,
-    })
+    }
+    head.push(small("Close", "log-close", json!({"hpc": row.id})));
+    let mut out = vec![json!({"type": "row", "gap": "small", "children": head})];
+    if let Some(f) = found {
+        if !f.task.is_empty() {
+            out.push(quiet(&format!("Task {} of this array", f.task)));
+        }
+        if f.guess {
+            out.push(quiet(
+                "Slurm did not say where this job logs: this is its default name.",
+            ));
+        }
+    }
+    match tail {
+        None if row.log_busy => out.push(quiet("Looking for the log…")),
+        None => {}
+        Some(t) => {
+            if let Some(why) = &t.problem {
+                out.push(trouble(why));
+            }
+            let share = budget / t.files.len().max(1);
+            for (i, f) in t.files.iter().enumerate() {
+                if t.files.len() > 1 {
+                    out.push(quiet(if i == 0 { "Output" } else { "Errors" }));
+                }
+                match f.what {
+                    What::Text => {
+                        let mut text = f.text.as_str();
+                        if text.len() > share {
+                            let mut cut = text.len() - share;
+                            while !text.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            // Whole lines only.
+                            cut = text[cut..].find('\n').map_or(text.len(), |n| cut + n + 1);
+                            text = &text[cut.min(text.len())..];
+                        }
+                        let lines = text.lines().count();
+                        if f.cut || text.len() < f.text.len() {
+                            out.push(quiet(&format!(
+                                "The last {lines} lines of {}",
+                                logs::size_words(f.size)
+                            )));
+                        }
+                        out.push(json!({"type": "markdown", "text": fenced(text)}));
+                    }
+                    What::Empty => out.push(quiet(&logs::state_words(f))),
+                    _ => out.push(trouble(&logs::state_words(f))),
+                }
+            }
+        }
+    }
+    if !row.readable() && tail.is_some() {
+        out.push(quiet(&format!(
+            "{} is not connected: connect to read the log again.",
+            row.name
+        )));
+    }
+    json!({"type": "stack", "id": format!("log-{job}"), "gap": "small", "children": out})
+}
+
+/// Put `block` under the row of `job` in the first list that shows it
+/// (inside a section too): the list is split after that row, the rest and
+/// its paging going to a second list. False: no list shows it.
+fn place_log(nodes: &mut Vec<Value>, job: &str, block: &Value) -> bool {
+    for i in 0..nodes.len() {
+        match nodes[i]["type"].as_str() {
+            Some("list") => {
+                let Some(at) = nodes[i]["items"]
+                    .as_array()
+                    .and_then(|items| items.iter().position(|it| it["meta"] == job))
+                else {
+                    continue;
+                };
+                let list = nodes[i].as_object_mut().expect("a list is an object");
+                let items = list["items"].as_array_mut().expect("items");
+                let rest: Vec<Value> = items.drain(at + 1..).collect();
+                let mut after = Vec::new();
+                if !rest.is_empty() {
+                    let mut b = json!({"type": "list",
+                        "id": format!("{}-after", list["id"].as_str().unwrap_or("jobs")),
+                        "items": rest});
+                    if let Some(more) = list.remove("more") {
+                        b["more"] = more;
+                    }
+                    after.push(b);
+                }
+                nodes.insert(i + 1, block.clone());
+                for (k, b) in after.into_iter().enumerate() {
+                    nodes.insert(i + 2 + k, b);
+                }
+                return true;
+            }
+            Some("section") => {
+                if let Some(children) = nodes[i]["children"].as_array_mut() {
+                    if place_log(children, job, block) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn array_tasks(j: &QueueJob) -> Option<u64> {
@@ -595,7 +774,7 @@ fn queue_item(row: &Row, j: &QueueJob, s: &Screen) -> Value {
     let mut actions: Vec<Value> = if waiting(j) {
         Vec::new()
     } else {
-        log_button(row, &j.id, &s.workspace).into_iter().collect()
+        log_button(row, &j.id).into_iter().collect()
     };
     if row.readable() {
         let p = json!({"hpc": row.id, "job": j.id});
@@ -627,23 +806,47 @@ fn queue_item(row: &Row, j: &QueueJob, s: &Screen) -> Value {
         "subtitle": short(&status_line(j, &row.today(s.now)), LINE_MAX), "actions": actions})
 }
 
-fn finished_item(row: &Row, j: &FinishedJob, s: &Screen) -> Value {
+/// How a finished job ended: `ok`, `warn` (cancelled) or `bad`.
+fn ended_as(j: &FinishedJob) -> &'static str {
     let ok = |st: &str| st == "COMPLETED";
     let good = match &j.array {
         Some(counts) => counts.keys().all(|st| ok(st)),
         None => ok(&j.state) && (j.exit.is_empty() || j.exit == "0:0"),
     };
-    let state = if good {
+    if good {
         "ok"
     } else if j.state.starts_with("CANCELLED") {
         "warn"
     } else {
         "bad"
-    };
+    }
+}
+
+/// This project's finished jobs split into those not seen yet and those
+/// seen (each newest first). Before `sacct` first answered, all are seen.
+fn fresh<'a>(
+    row: &Row,
+    finished: Vec<&'a FinishedJob>,
+) -> (Vec<&'a FinishedJob>, Vec<&'a FinishedJob>) {
+    match &row.jobs.seen {
+        Some(seen) => finished.into_iter().partition(|j| !seen.has(j)),
+        None => (Vec::new(), finished),
+    }
+}
+
+/// The ids of the finished jobs a card draws as new (the glue keeps them:
+/// they are seen once the view is next opened).
+pub fn drawn_new(row: &Row, workspace: &str) -> Vec<String> {
+    let [(_, f), _] = split(row, workspace);
+    fresh(row, f).0.iter().map(|j| j.id.clone()).collect()
+}
+
+fn finished_item(row: &Row, j: &FinishedJob) -> Value {
+    let state = ended_as(j);
     let name = if j.name.is_empty() { "job" } else { &j.name };
     json!({"title": short(name, JOB_NAME_MAX), "meta": j.id, "mono": true, "state": state,
         "subtitle": short(&finished_line(j), LINE_MAX),
-        "actions": log_button(row, &j.id, &s.workspace).into_iter().collect::<Vec<_>>()})
+        "actions": log_button(row, &j.id).into_iter().collect::<Vec<_>>()})
 }
 
 /// Which list of a card: running and waiting, finished, or both in one
@@ -651,8 +854,12 @@ fn finished_item(row: &Row, j: &FinishedJob, s: &Screen) -> Value {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Part {
     Queue,
+    /// Finished jobs not seen yet.
     Finished,
+    /// Running and waiting, then the finished ones not seen yet.
     Both,
+    /// Finished jobs already seen, behind their one line.
+    Seen,
     Other,
 }
 
@@ -662,14 +869,21 @@ impl Part {
             Part::Queue => "queue",
             Part::Finished => "finished",
             Part::Both => "both",
+            Part::Seen => "seen",
             Part::Other => "other",
         }
     }
 
     fn from_word(w: &str) -> Option<Part> {
-        [Part::Queue, Part::Finished, Part::Both, Part::Other]
-            .into_iter()
-            .find(|p| p.word() == w)
+        [
+            Part::Queue,
+            Part::Finished,
+            Part::Both,
+            Part::Seen,
+            Part::Other,
+        ]
+        .into_iter()
+        .find(|p| p.word() == w)
     }
 }
 
@@ -681,10 +895,12 @@ enum Which<'a> {
 /// One list's rows from `from`, at most `count`, and how many it has.
 fn items(row: &Row, s: &Screen, part: Part, from: usize, count: usize) -> (Vec<Value>, usize) {
     let [(q, f), (qo, fo)] = split(row, &s.workspace);
+    let (new, seen) = fresh(row, f);
     let (queue, finished): (&[&QueueJob], &[&FinishedJob]) = match part {
         Part::Queue => (&q, &[]),
-        Part::Finished => (&[], &f),
-        Part::Both => (&q, &f),
+        Part::Finished => (&[], &new),
+        Part::Both => (&q, &new),
+        Part::Seen => (&[], &seen),
         Part::Other => (&qo, &fo),
     };
     let total = queue.len() + finished.len();
@@ -696,7 +912,7 @@ fn items(row: &Row, s: &Screen, part: Part, from: usize, count: usize) -> (Vec<V
         .take(count)
         .map(|w| match w {
             Which::Q(q) => queue_item(row, q, s),
-            Which::F(f) => finished_item(row, f, s),
+            Which::F(f) => finished_item(row, f),
         })
         .collect();
     (out, total)
@@ -747,8 +963,9 @@ fn jobs(row: &Row, s: &Screen, first: Firsts) -> Vec<Value> {
         None => return vec![],
     };
     let [(q, f), (qo, fo)] = split(row, &s.workspace);
+    let (f, seen) = fresh(row, f);
     let mut out = Vec::new();
-    let label = if q.is_empty() && f.is_empty() && j.queue_ms.is_some() {
+    let label = if q.is_empty() && f.is_empty() && seen.is_empty() && j.queue_ms.is_some() {
         format!("Slurm jobs · {when} · none")
     } else {
         format!("Slurm jobs · {when}")
@@ -766,10 +983,30 @@ fn jobs(row: &Row, s: &Screen, first: Firsts) -> Vec<Value> {
                     row,
                     s,
                     Part::Finished,
-                    Some(format!("Finished · {}", f.len())),
+                    Some(format!("Finished · {} new", f.len())),
                     first.1,
                 ));
             }
+        }
+    }
+    // Finished jobs already seen: one quiet line that opens to them.
+    if !seen.is_empty() {
+        let failed = seen.iter().filter(|j| ended_as(j) == "bad").count();
+        let mut title = format!("Finished · {} in the last two days", seen.len());
+        if failed > 0 {
+            title.push_str(&format!(" · {failed} failed"));
+        }
+        out.push(
+            json!({"type": "section", "id": "finished-seen", "level": 2, "collapsed": true,
+            "title": title, "children": [job_list(row, s, Part::Seen, None, first.1)]}),
+        );
+    }
+    // The open log, under its job's row (paged out of sight: after the lists).
+    if let Some(job) = &row.log_open {
+        let open = s.rows.iter().filter(|r| r.log_open.is_some()).count();
+        let block = log_block(row, s, job, LOG_VIEW_BYTES / open.max(1));
+        if !place_log(&mut out, job, &block) {
+            out.push(block);
         }
     }
     if let Some(p) = &j.problem {
@@ -928,7 +1165,9 @@ fn budget(s: &Screen) -> (Firsts, usize) {
     for row in &s.rows {
         if row.slurm() {
             let [(q, f), (qo, fo)] = split(row, &s.workspace);
-            rows += q.len().min(QUEUE_FIRST) + f.len().min(FINISHED_FIRST);
+            let (new, seen) = fresh(row, f);
+            rows += q.len().min(QUEUE_FIRST) + new.len().min(FINISHED_FIRST);
+            rows += seen.len().min(FINISHED_FIRST);
             rows += (qo.len() + fo.len()).min(OTHER_FIRST);
         }
         notes += usize::from(!row.about.shown().trim().is_empty());
@@ -974,6 +1213,7 @@ pub fn screen(s: &Screen) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Seen;
     use crate::slurm::{parse_sacct, parse_squeue};
 
     const NOW: u64 = 1_796_821_200_000; // 2026-12-09T13:00:00Z
@@ -1006,7 +1246,7 @@ mod tests {
         Found {
             path: path.into(),
             guess,
-            at: 0,
+            ..Found::default()
         }
     }
 
@@ -1018,6 +1258,112 @@ mod tests {
             }
         });
         out
+    }
+
+    #[test]
+    fn an_open_log_shows_under_its_row_in_plain_words() {
+        let (queue, _) = parse_squeue(
+            "1|1||RUNNING|None|node-1|1:00|N/A|0:10|1|1G|/home/u/proj|one\n\
+             2|2||RUNNING|None|node-2|1:00|N/A|0:10|1|1G|/home/u/proj|two\n\
+             3|3||RUNNING|None|node-3|1:00|N/A|0:10|1|1G|/home/u/proj|three\n",
+        );
+        let mut logs = BTreeMap::new();
+        logs.insert(
+            "2".to_string(),
+            Found {
+                path: "/home/u/proj/a/slurm-2.out".into(),
+                err: "/home/u/proj/a/err-2.txt".into(),
+                ..Found::default()
+            },
+        );
+        let mut tails = Tails::new();
+        let text = "start\n```` not a fence\nend";
+        tails.insert(
+            "2".to_string(),
+            logs::Tail {
+                at: NOW - 60_000,
+                files: vec![
+                    logs::TailFile {
+                        path: "/home/u/proj/a/slurm-2.out".into(),
+                        what: What::Text,
+                        text: text.into(),
+                        size: 5_000_000,
+                        cut: true,
+                    },
+                    logs::TailFile {
+                        path: "/home/u/proj/a/err-2.txt".into(),
+                        what: What::Missing,
+                        ..logs::TailFile::default()
+                    },
+                ],
+                problem: None,
+            },
+        );
+        let row = Row {
+            id: "here".into(),
+            name: "alpha".into(),
+            kind: Kind::Slurm,
+            jobs: Jobs {
+                queue_ms: Some(1),
+                queue,
+                ..Jobs::default()
+            },
+            logs,
+            tails,
+            log_open: Some("2".into()),
+            ..Row::default()
+        };
+        let t = screen(&screen_with(vec![row.clone()], Ui::default()));
+        let card = &cards(&t)[0];
+        let mut ids = Vec::new();
+        walk(card, &mut |v| {
+            if let Some(id) = v["id"].as_str() {
+                ids.push(id.to_string());
+            }
+        });
+        let at = |id: &str| ids.iter().position(|x| x == id).unwrap_or(99);
+        assert!(
+            at("jobs-both") < at("log-2") && at("log-2") < at("jobs-both-after"),
+            "{ids:?}"
+        );
+        let s = card.to_string();
+        assert!(s.contains(r#""label":"Hide log""#) && s.contains(r#""label":"Open file""#));
+        assert!(
+            s.contains("`````text\\nstart"),
+            "a fence the log can't close"
+        );
+        assert!(s.contains("The last 3 lines of 5.0 MB"));
+        assert!(s.contains("Output") && s.contains("Errors"));
+        assert!(
+            s.contains("No log at /home/u/proj/a/err-2.txt: the job may have written elsewhere")
+        );
+        assert!(s.contains("· as of "));
+        // While it is read for the first time.
+        let busy = Row {
+            tails: Tails::new(),
+            log_busy: true,
+            ..row.clone()
+        };
+        let s = screen(&screen_with(vec![busy], Ui::default())).to_string();
+        assert!(s.contains("Looking for the log…") && s.contains("reading…"));
+        // Not connected: no Log to click; what was read says so.
+        let away = Row {
+            id: "h1".into(),
+            host: Some("alpha".into()),
+            log_open: None,
+            ..row.clone()
+        };
+        let s = screen(&screen_with(vec![away], Ui::default())).to_string();
+        assert!(!s.contains(r#""label":"Log""#));
+        // A huge log is drawn within the view's share.
+        let mut big = row.clone();
+        let huge: String = (0..4000)
+            .map(|i| format!("line {i} {}\n", "x".repeat(60)))
+            .collect();
+        big.tails.get_mut("2").unwrap().files[0].text = huge;
+        let s = screen(&screen_with(vec![big], Ui::default())).to_string();
+        assert!(s.len() < 80_000, "{}", s.len());
+        assert!(s.contains("line 3999 "));
     }
 
     #[test]
@@ -1220,7 +1566,7 @@ mod tests {
         };
         let t = screen(&screen_with(vec![row.clone()], Ui::default())).to_string();
         assert!(t.contains("Cancels every task of this array"));
-        assert!(t.contains("Copy likely log path") && t.contains("A guess"));
+        assert!(t.contains(r#""label":"Log""#));
         let ui = Ui {
             confirm: Some(("here".into(), "10".into())),
             ..Ui::default()
@@ -1345,6 +1691,98 @@ mod tests {
         assert!(after.iter().any(|p| p.ends_with("/hpc-b/jobs-both")));
         let reordered = ids(vec![hpc("b", "gpu-cluster"), hpc("c", "lab-server")]);
         assert_eq!(of_b(&reordered), of_b(&after));
+    }
+
+    #[test]
+    fn new_finished_jobs_show_and_seen_ones_fold_behind_one_line() {
+        let (queue, _) =
+            parse_squeue("1|1|N/A|RUNNING|None|node-1|1:00:00|N/A|0:10|4|8G|/home/u/proj|run\n");
+        let finished = parse_sacct(
+            "5|COMPLETED|0:0|00:10:00|00:10:00|1|1G||1|2026-12-08T10:00:00|/home/u/proj|1|old-ok\n\
+             6|FAILED|1:0|00:10:00|00:10:00|1|1G||1|2026-12-08T11:00:00|/home/u/proj|1|old-failed\n\
+             7|OUT_OF_MEMORY|0:125|00:10:00|00:10:00|1|1G||1|2026-12-09T10:00:00|/home/u/proj|1|new-oom\n",
+        )
+        .jobs;
+        let row = |seen: Option<Seen>, finished: Vec<FinishedJob>| Row {
+            id: "here".into(),
+            name: "alpha".into(),
+            kind: Kind::Slurm,
+            jobs: Jobs {
+                queue_ms: Some(1),
+                queue: queue.clone(),
+                finished_ms: Some(1),
+                finished,
+                seen,
+                ..Jobs::default()
+            },
+            ..Row::default()
+        };
+        // What a card's jobs read as: each list's rows, and each fold.
+        let read = |r: Row| {
+            let t = screen(&screen_with(vec![r], Ui::default()));
+            check(&t);
+            let c = &cards(&t)[0];
+            let mut out = Vec::new();
+            for k in c["children"].as_array().unwrap() {
+                match k["type"].as_str().unwrap() {
+                    "list" => out.push(format!(
+                        "{}: {}",
+                        k["id"].as_str().unwrap(),
+                        k["items"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|i| i["title"].as_str().unwrap())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                    "section" if k["id"] == "finished-seen" => {
+                        assert_eq!(k["collapsed"], true);
+                        assert_eq!(k["level"], 2);
+                        let rows = k["children"][0]["items"].as_array().unwrap().len();
+                        out.push(format!("{} ({rows} inside)", k["title"].as_str().unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+        let two_seen = Seen {
+            ids: vec!["5".into(), "6".into()],
+            ..Seen::default()
+        };
+        // The new one (it failed) under the queue; the seen ones folded.
+        assert_eq!(
+            read(row(Some(two_seen), finished.clone())),
+            [
+                "jobs-both: run, new-oom",
+                "Finished · 2 in the last two days · 1 failed (2 inside)"
+            ]
+        );
+        // None new: the queue, then the one line.
+        assert_eq!(
+            read(row(None, finished.clone())),
+            [
+                "jobs-both: run",
+                "Finished · 3 in the last two days · 2 failed (3 inside)"
+            ]
+        );
+        // All new: no line.
+        assert_eq!(
+            read(row(Some(Seen::default()), finished.clone())),
+            ["jobs-both: run, new-oom, old-failed, old-ok"]
+        );
+        // No finished jobs: no line.
+        assert_eq!(read(row(Some(Seen::default()), vec![])), ["jobs-both: run"]);
+        // What the glue keeps as drawn: the new ones only.
+        let r = row(
+            Some(Seen {
+                ids: vec!["5".into()],
+                ..Seen::default()
+            }),
+            finished,
+        );
+        assert_eq!(drawn_new(&r, "/home/u/proj"), ["7", "6"]);
     }
 
     #[test]
@@ -1654,6 +2092,7 @@ mod tests {
                     confirm_remove: Some(open.clone()),
                     message: Some("Connected to node-0.".into()),
                     editing: Some((open.clone(), "about".into(), NOW)),
+                    logs_open: BTreeMap::new(),
                 },
             ] {
                 for busy in [false, true] {
@@ -1717,6 +2156,8 @@ mod tests {
                 queue: queue.clone(),
                 finished_ms: Some(1),
                 finished: finished.clone(),
+                // Every other one has all 500 new; the rest all seen.
+                seen: (i % 2 == 1).then(Seen::default),
                 ..Jobs::default()
             },
             about: About {
@@ -1740,7 +2181,11 @@ mod tests {
                 let open = cards(&t).iter().filter(|c| c["collapsed"] == false).count();
                 assert_eq!(open, n, "own and connected with jobs open");
                 // The rest pages in, a page at a time, to the end.
-                for (hpc, list, total) in [("here", "queue", 500), ("here", "other", 500)] {
+                let mut lists = vec![("here", "queue", 500), ("here", "other", 500)];
+                if n == 16 {
+                    lists.extend([("h1", "finished", 500), ("h2", "seen", 500)]);
+                }
+                for (hpc, list, total) in lists {
                     let mut from = 0;
                     let mut seen = 0;
                     loop {
@@ -1779,9 +2224,14 @@ mod tests {
                 QUEUE_FIRST,
                 true,
             ),
-            ("Finished · 500".into(), FINISHED_FIRST, true),
+            ("Finished · 500 new".into(), FINISHED_FIRST, true),
         ];
         assert_eq!(lists, labels);
+        let rows: Vec<Row> = (0..3).map(heavy).collect();
+        let t = screen(&screen_with(rows, Ui::default()));
+        assert!(t
+            .to_string()
+            .contains("Finished · 500 in the last two days"));
         // A long note shows its head; the rest is one quiet line away.
         let text = t.to_string();
         assert!(text.contains("more lines"), "{}", &text[..2000]);

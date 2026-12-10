@@ -399,6 +399,15 @@ pub fn marker(seed: u64) -> String {
     format!("@@chimaera-hpc-{seed:x}@@")
 }
 
+/// Where Slurm is not on the PATH a plain `sh` gets, the PATH of a login
+/// shell is borrowed (bash's, else `/etc/profile` sourced in a subshell),
+/// never sourced in the script's own shell. Starts every script that runs
+/// Slurm's programs.
+pub const PATH_PRELUDE: &str = "command -v squeue >/dev/null 2>&1 || { \
+     P=$(bash -lc \"printf \\\"\\\\n%s\\\" \\\"\\$PATH\\\"\" </dev/null 2>/dev/null | tail -n 1); \
+     [ -n \"$P\" ] || P=$( ( . /etc/profile >/dev/null 2>&1; printf %s \"$PATH\" ) </dev/null 2>/dev/null ); \
+     [ -n \"$P\" ] && PATH=\"$P\"; };";
+
 /// The batched read of an HPC: the shared note with its POSIX `cksum`, the
 /// HPC's clock offset, whether Slurm is there, the user's queue and the
 /// last two days' finished jobs, each after a marker line. Where squeue is
@@ -410,11 +419,7 @@ pub fn marker(seed: u64) -> String {
 /// kept. One line, no single quotes. Sent on stdin to [`READ_COMMAND`].
 pub fn read_script(marker: &str) -> String {
     format!(
-        "command -v squeue >/dev/null 2>&1 || {{ \
-         P=$(bash -lc \"printf \\\"\\\\n%s\\\" \\\"\\$PATH\\\"\" </dev/null 2>/dev/null | tail -n 1); \
-         [ -n \"$P\" ] || P=$( ( . /etc/profile >/dev/null 2>&1; printf %s \"$PATH\" ) </dev/null 2>/dev/null ); \
-         [ -n \"$P\" ] && PATH=\"$P\"; }}; \
-         M=\"{marker}\"; echo \"$M begin $(date +%z)\"; f=\"$HOME/.chimaera/hpc-about.md\"; \
+        "{PATH_PRELUDE} M=\"{marker}\"; echo \"$M begin $(date +%z)\"; f=\"$HOME/.chimaera/hpc-about.md\"; \
          if [ -f \"$f\" ]; then set -- $(cksum < \"$f\"); echo \"$M about $1:$2\"; head -c 65537 \"$f\"; echo; \
          else echo \"$M about none\"; fi; \
          if command -v squeue >/dev/null 2>&1; then u=\"${{USER:-$(id -un)}}\"; \

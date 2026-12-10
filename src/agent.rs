@@ -51,7 +51,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "slurm_jobs",
-            "The user's Slurm jobs on one of this project's HPCs: running and waiting (with a plain status), and those that finished in the last two days with what they used. Read at most once a minute; the answer says how old it is. With job, that one job in full.",
+            "The user's Slurm jobs on one of this project's HPCs: running and waiting (with a plain status), and those that finished in the last two days with what they used. Read at most once a minute; the answer says how old it is. With job, that one job in full, with where its log is and the log's last 40 lines (read now; stdout and stderr when they are two files; for an array, one task's).",
             json!({
                 "type": "object",
                 "properties": {
@@ -309,15 +309,24 @@ pub fn job_text(row: &Row, id: &str, now: u64, today: &str) -> String {
         .queue_ms
         .map(|t| format!(" (as of {})", when(row, now, t)))
         .unwrap_or_default();
-    let log = match row.logs.get(id) {
-        Some(f) if f.path.is_empty() => String::new(),
-        Some(f) if f.guess => format!(
-            "Log (a guess; Slurm no longer knows this job): {}\n",
-            f.path
-        ),
-        Some(f) => format!("Log: {}\n", f.path),
-        None => String::new(),
-    };
+    let found = row.logs.get(id).filter(|f| !f.path.is_empty());
+    let mut log = String::new();
+    if let Some(f) = found {
+        if !f.task.is_empty() {
+            log.push_str(&format!("Its log is task {}'s.\n", f.task));
+        }
+        if f.guess {
+            log.push_str("Slurm did not say where it logs: its default name.\n");
+        }
+    }
+    match (row.tails.get(id), found) {
+        (Some(t), _) => {
+            log.push_str(&format!("Log read at {}:\n", when(row, now, t.at)));
+            log.push_str(&crate::logs::agent_excerpt(t));
+        }
+        (None, Some(f)) => log.push_str(&format!("Log: {}\n", f.path)),
+        (None, None) => {}
+    }
     if let Some(q) = j.queue.iter().find(|q| q.id == id) {
         let mut out = format!(
             "{} ({}) on {}{age}\n{}\n",

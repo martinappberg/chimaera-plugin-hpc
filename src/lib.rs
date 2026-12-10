@@ -5,6 +5,7 @@
 //! natively; `plugin.rs` is the thin glue to the host.
 
 pub mod agent;
+pub mod logs;
 pub mod model;
 pub mod notes;
 pub mod plugin;

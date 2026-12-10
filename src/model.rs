@@ -32,6 +32,12 @@ pub const PENDING_MAX: usize = 3 * HPCS_MAX + 8;
 pub const FLIGHTS_MAX: usize = 4;
 /// Log paths kept, across every HPC.
 pub const LOGS_MAX: usize = 50;
+/// Finished jobs one HPC keeps as seen one by one; past it the oldest
+/// fold into [`Seen::until`].
+pub const SEEN_MAX: usize = 1000;
+/// A view drawn this soon after this plugin asked windows to draw it again
+/// is that redraw, not a person opening the view.
+pub const REDRAW_MS: u64 = 5_000;
 /// A job not heard of for this long is given up on (its event was lost).
 pub const FLIGHT_STALE_MS: u64 = 15 * 60_000;
 
@@ -284,6 +290,116 @@ pub struct Jobs {
     pub problem: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
+    /// Which finished jobs the view has shown here; `None` until the first
+    /// answer of `sacct`, which starts every job it lists as seen.
+    #[serde(default)]
+    pub seen: Option<Seen>,
+}
+
+/// The finished jobs this project's view has shown, so they fold behind
+/// one line: those seen one by one, and every job that ended at or before
+/// `until` (the HPC's own `End` time, `YYYY-MM-DDTHH:MM:SS`). Only jobs
+/// still in the last answer are kept, at most [`SEEN_MAX`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    #[serde(default)]
+    pub until: String,
+    /// Oldest first.
+    #[serde(default)]
+    pub ids: Vec<String>,
+    /// Drawn as new: seen once the view is next opened.
+    #[serde(default)]
+    pub drawn: Vec<String>,
+}
+
+impl Seen {
+    pub fn has(&self, j: &FinishedJob) -> bool {
+        (!self.until.is_empty() && j.end.as_str() <= self.until.as_str() && ended(&j.end))
+            || self.ids.iter().any(|i| i == &j.id)
+    }
+}
+
+/// An `End` Slurm wrote as a time (not `Unknown`, not empty).
+fn ended(end: &str) -> bool {
+    end.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+impl Jobs {
+    /// After `sacct` answered: the first answer starts as seen; later ones
+    /// keep only what is still listed, within `cap`.
+    pub fn settle_seen(&mut self, cap: usize) {
+        let first = self.seen.is_none();
+        let mut s = self.seen.take().unwrap_or_default();
+        if first {
+            let mut all: Vec<&FinishedJob> = self.finished.iter().collect();
+            all.sort_by(|a, b| a.end.cmp(&b.end));
+            s.ids = all.iter().map(|j| j.id.clone()).collect();
+        }
+        let listed = |id: &String| self.finished.iter().any(|j| &j.id == id);
+        s.ids.retain(listed);
+        s.drawn.retain(listed);
+        self.seen = Some(s);
+        self.bound_seen(cap);
+    }
+
+    /// The view was opened afresh: what it drew as new is seen now.
+    /// Whether anything changed.
+    pub fn seen_what_was_drawn(&mut self, cap: usize) -> bool {
+        let Some(s) = self.seen.as_mut() else {
+            return false;
+        };
+        if s.drawn.is_empty() {
+            return false;
+        }
+        for id in std::mem::take(&mut s.drawn) {
+            if !s.ids.contains(&id) {
+                s.ids.push(id);
+            }
+        }
+        self.bound_seen(cap);
+        true
+    }
+
+    /// One job seen now (the user cancelled it from here). Before the
+    /// first answer nothing is kept: that answer starts all as seen.
+    pub fn see(&mut self, id: &str, cap: usize) {
+        let Some(s) = self.seen.as_mut() else {
+            return;
+        };
+        if !s.ids.iter().any(|i| i == id) {
+            s.ids.push(id.to_string());
+        }
+        self.bound_seen(cap);
+    }
+
+    /// What the view drew as new this time. Whether it changed.
+    pub fn set_drawn(&mut self, ids: Vec<String>) -> bool {
+        match self.seen.as_mut() {
+            Some(s) if s.drawn != ids => {
+                s.drawn = ids;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Past `cap` ids, the oldest fold into `until`.
+    fn bound_seen(&mut self, cap: usize) {
+        let Some(s) = self.seen.as_mut() else {
+            return;
+        };
+        if s.ids.len() > cap {
+            let extra = s.ids.len() - cap;
+            for id in s.ids.drain(..extra) {
+                if let Some(j) = self.finished.iter().find(|j| j.id == id) {
+                    if ended(&j.end) && j.end > s.until {
+                        s.until = j.end.clone();
+                    }
+                }
+            }
+        }
+        s.drawn.truncate(cap);
+    }
 }
 
 /// One thing to do, as a job (for another HPC, one ssh call).
@@ -322,7 +438,13 @@ pub enum Step {
         hpc: String,
         job: String,
     },
+    /// Find a job's log and read its end (one script).
     Log {
+        hpc: String,
+        job: String,
+    },
+    /// Read the end of a log already found again (Refresh).
+    Tail {
         hpc: String,
         job: String,
     },
@@ -338,7 +460,8 @@ impl Step {
             | Step::Read { hpc }
             | Step::Write { hpc }
             | Step::Cancel { hpc, .. }
-            | Step::Log { hpc, .. } => hpc,
+            | Step::Log { hpc, .. }
+            | Step::Tail { hpc, .. } => hpc,
             _ => OWN_ID,
         }
     }
@@ -399,7 +522,15 @@ pub struct Live {
 /// A job's log, as found: the path Slurm writes to, or a guess at it.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Found {
+    /// The job's output (its stdout).
     pub path: String,
+    /// Its stderr, when that is another file.
+    #[serde(default)]
+    pub err: String,
+    /// For an array, the task whose log this is (`4800_2`).
+    #[serde(default)]
+    pub task: String,
+    /// Slurm's default name, not a path Slurm reported.
     #[serde(default)]
     pub guess: bool,
     #[serde(default)]
@@ -492,6 +623,9 @@ pub struct Ui {
     /// are read-only until Edit, so a glance never meets an open field.
     #[serde(default)]
     pub editing: Option<(String, String, u64)>,
+    /// The log open in each card: HPC id → job id (one a card).
+    #[serde(default)]
+    pub logs_open: BTreeMap<String, String>,
 }
 
 /// The runtime (memory state).
@@ -520,6 +654,13 @@ pub struct Runtime {
     /// When the view was last drawn (reads happen only while it is shown).
     #[serde(default)]
     pub shown_ms: u64,
+    /// When this plugin last asked windows to draw the view again, and the
+    /// width the view was last drawn at: a draw that is neither is a person
+    /// opening it.
+    #[serde(default)]
+    pub invalidated_ms: u64,
+    #[serde(default)]
+    pub width: String,
     /// The arguments of agents' calls waiting on a job, by job id.
     #[serde(default)]
     pub waits: BTreeMap<String, serde_json::Value>,
@@ -529,6 +670,16 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Whether this draw is a person opening the view: not the redraw this
+    /// plugin asked for a moment ago, and not the same window changing
+    /// width (`narrow`/`wide`).
+    pub fn opened_afresh(&mut self, now: u64, width: &str) -> bool {
+        let redraw = now.saturating_sub(self.invalidated_ms) < REDRAW_MS;
+        let resized = !self.width.is_empty() && self.width != width;
+        self.width = width.to_string();
+        !redraw && !resized
+    }
+
     pub fn live(&mut self, hpc: &str) -> &mut Live {
         self.hpcs.entry(hpc.to_string()).or_default()
     }
@@ -941,6 +1092,7 @@ mod tests {
                     path: format!("/w/slurm-{i}.out"),
                     guess: false,
                     at: i,
+                    ..Found::default()
                 },
             );
         }
@@ -960,5 +1112,109 @@ mod tests {
         assert!(!no_slurm(None, ""), "a timeout");
         assert!(!no_slurm(Some(1), "slurm_load_ctl_conf error"));
         assert!(!no_slurm(None, "too many jobs waiting; try again"));
+    }
+
+    fn ended_at(id: &str, end: &str) -> FinishedJob {
+        FinishedJob {
+            id: id.into(),
+            state: "COMPLETED".into(),
+            end: end.into(),
+            ..FinishedJob::default()
+        }
+    }
+
+    #[test]
+    fn the_first_answer_starts_seen_and_later_ones_are_new_until_opened() {
+        let mut j = Jobs {
+            finished: vec![
+                ended_at("1", "2026-12-08T10:00:00"),
+                ended_at("2", "2026-12-09T10:00:00"),
+            ],
+            ..Jobs::default()
+        };
+        // Cancelled before any answer: nothing kept, the answer decides.
+        j.see("1", SEEN_MAX);
+        assert!(j.seen.is_none());
+        j.settle_seen(SEEN_MAX);
+        let s = j.seen.clone().unwrap();
+        assert!(
+            j.finished.iter().all(|f| s.has(f)),
+            "two days of history are not news"
+        );
+        // A job ends and one fails: new.
+        j.finished.push(ended_at("3", "2026-12-09T11:00:00"));
+        j.finished.push(FinishedJob {
+            state: "OUT_OF_MEMORY".into(),
+            ..ended_at("4", "2026-12-09T12:00:00")
+        });
+        j.settle_seen(SEEN_MAX);
+        let s = j.seen.clone().unwrap();
+        assert!(!s.has(&j.finished[2]) && !s.has(&j.finished[3]));
+        // Drawn as new, then redrawn: still new.
+        assert!(j.set_drawn(vec!["3".into(), "4".into()]));
+        assert!(!j.set_drawn(vec!["3".into(), "4".into()]));
+        assert!(!j.seen.as_ref().unwrap().has(&j.finished[3]));
+        // The view is opened again: seen.
+        assert!(j.seen_what_was_drawn(SEEN_MAX));
+        assert!(!j.seen_what_was_drawn(SEEN_MAX));
+        let s = j.seen.clone().unwrap();
+        assert!(j.finished.iter().all(|f| s.has(f)));
+        // A job cancelled from here is seen once it shows.
+        j.see("5", SEEN_MAX);
+        j.finished.push(FinishedJob {
+            state: "CANCELLED by 1000".into(),
+            ..ended_at("5", "2026-12-09T13:00:00")
+        });
+        j.settle_seen(SEEN_MAX);
+        assert!(j.seen.as_ref().unwrap().has(&j.finished[4]));
+        // Out of the two-day answer: forgotten.
+        j.finished.retain(|f| f.id != "1" && f.id != "3");
+        j.settle_seen(SEEN_MAX);
+        let ids = &j.seen.as_ref().unwrap().ids;
+        assert!(!ids.contains(&"1".to_string()) && !ids.contains(&"3".to_string()));
+    }
+
+    #[test]
+    fn seen_stays_bounded_and_the_oldest_stay_seen() {
+        let mut j = Jobs {
+            finished: (0..50)
+                .map(|i| ended_at(&i.to_string(), &format!("2026-12-09T10:{i:02}:00")))
+                .collect(),
+            ..Jobs::default()
+        };
+        j.settle_seen(10);
+        let s = j.seen.clone().unwrap();
+        assert_eq!(s.ids.len(), 10);
+        assert_eq!(s.until, "2026-12-09T10:39:00");
+        assert!(
+            j.finished.iter().all(|f| s.has(f)),
+            "folded into until, still seen"
+        );
+        // A job that ends later is new.
+        j.finished.push(ended_at("50", "2026-12-09T11:00:00"));
+        j.settle_seen(10);
+        assert!(!j.seen.as_ref().unwrap().has(&j.finished[50]));
+        // One that never got an End is never seen by the time alone.
+        assert!(!Seen {
+            until: "2026-12-09T23:00:00".into(),
+            ..Seen::default()
+        }
+        .has(&ended_at("x", "Unknown")));
+    }
+
+    #[test]
+    fn a_person_opening_the_view_is_told_from_a_redraw() {
+        let mut rt = Runtime::default();
+        assert!(rt.opened_afresh(100_000, "wide"), "the first draw");
+        assert!(
+            !rt.opened_afresh(100_500, "narrow"),
+            "the same window, narrower"
+        );
+        rt.invalidated_ms = 200_000;
+        assert!(
+            !rt.opened_afresh(201_000, "narrow"),
+            "the redraw this plugin asked for"
+        );
+        assert!(rt.opened_afresh(400_000, "narrow"), "opened again later");
     }
 }

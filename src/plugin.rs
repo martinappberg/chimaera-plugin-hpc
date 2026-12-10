@@ -16,8 +16,10 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::agent;
+use crate::logs::{self, Tail, Tails};
 use crate::model::{
-    no_slurm, plan, Ask, Connecting, Flight, Found, Jobs, Kind, Own, Project, Runtime, Step, OWN_ID,
+    no_slurm, plan, Ask, Connecting, Flight, Jobs, Kind, Own, Project, Runtime, Step, OWN_ID,
+    SEEN_MAX,
 };
 use crate::notes::{self, About};
 use crate::slurm;
@@ -71,6 +73,17 @@ fn note_base_file(id: &str) -> String {
 }
 fn jobs_file(id: &str) -> String {
     format!("slurm/{id}.json")
+}
+fn tails_file(id: &str) -> String {
+    format!("logs/{id}.json")
+}
+fn tails(cx: &Context, id: &str) -> Tails {
+    read_json(cx, &tails_file(id))
+}
+fn save_tail(cx: &Context, id: &str, job: &str, t: Tail) {
+    let mut all = tails(cx, id);
+    logs::keep(&mut all, job, t);
+    write_json(cx, &tails_file(id), &all)
 }
 
 fn project(cx: &Context) -> Project {
@@ -341,27 +354,17 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
             s.stdin = Some(notes::wire(&text));
             s
         }
-        Step::Cancel { hpc, job } | Step::Log { hpc, job } => {
+        Step::Cancel { hpc, job } => {
             if !slurm::valid_job_id(job) {
                 return Err(format!("{job} is not a Slurm job id"));
             }
-            let cancel = matches!(step, Step::Cancel { .. });
-            let (program, args): (&'static str, Vec<String>) = if cancel {
-                ("scancel", vec![job.clone()])
-            } else {
-                ("scontrol", vec!["show".into(), "job".into(), job.clone()])
-            };
-            let label = if cancel {
-                format!("Cancelling job {job}")
-            } else {
-                format!("Finding the log of job {job}")
-            };
+            let label = format!("Cancelling job {job}");
             if hpc == OWN_ID {
-                spec(program, args, 30, label)
+                spec("scancel", vec![job.clone()], 30, label)
             } else {
                 let (host, path) = target(c, rt, hpc)?;
                 // The id is digits and `_` only (checked above).
-                let remote = format!("{program} {}", args.join(" "));
+                let remote = format!("scancel {job}");
                 spec(
                     "ssh",
                     ssh::over_master_args(&path, &host, &remote),
@@ -369,6 +372,45 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
                     label,
                 )
             }
+        }
+        Step::Log { hpc, job } | Step::Tail { hpc, job } => {
+            if !slurm::valid_job_id(job) {
+                return Err(format!("{job} is not a Slurm job id"));
+            }
+            let script = match step {
+                Step::Tail { .. } => {
+                    let f = rt
+                        .logs
+                        .get(&format!("{hpc}/{job}"))
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut files = vec![f.path.as_str()];
+                    if !f.err.is_empty() {
+                        files.push(f.err.as_str());
+                    }
+                    logs::tail_script(marker, &files)?
+                }
+                _ => {
+                    let (dir, array) = job_dir(c.cx, hpc, job);
+                    logs::log_script(marker, job, &dir, array)
+                }
+            };
+            let label = format!("Reading the log of job {job}");
+            // The script goes on stdin: Slurm's paths never reach a
+            // command line.
+            let mut s = if hpc == OWN_ID {
+                spec("sh", vec!["-s".into()], 60, label)
+            } else {
+                let (host, path) = target(c, rt, hpc)?;
+                spec(
+                    "ssh",
+                    ssh::over_master_args(&path, &host, ssh::READ_COMMAND),
+                    60,
+                    label,
+                )
+            };
+            s.stdin = Some(script);
+            s
         }
     })
 }
@@ -653,6 +695,8 @@ fn digest(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: Outcome) {
             if ok {
                 let mut j = jobs(cx, &hpc);
                 j.queue.retain(|q| &q.id != job);
+                // Cancelled from here: no news when it shows as finished.
+                j.see(job, SEEN_MAX);
                 save_jobs(cx, &hpc, &j);
                 rt.ui.message = Some(format!("Asked Slurm to cancel job {job}."));
             } else if hpc != OWN_ID && master_gone(&o.stderr) {
@@ -667,59 +711,72 @@ fn digest(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: Outcome) {
                 ));
             }
         }
-        Step::Log { job, .. } => {
-            let fields = slurm::scontrol_fields(&o.stdout);
-            let found = match slurm::stdout_path(&fields) {
-                Some(path) => Found {
-                    path,
-                    guess: false,
-                    at: now,
-                },
+        Step::Log { job, .. } | Step::Tail { job, .. } => {
+            let files = logs::parse_tail(&o.stdout, &f.marker);
+            if let Step::Log { .. } = &f.step {
+                let mut found = logs::parse_found(&o.stdout, &f.marker).unwrap_or_default();
+                found.at = now;
+                if found.task.is_empty() && !job.contains('_') {
+                    found.task = logs::task_of(&found.path, job);
+                }
+                if files.is_some() || !found.path.is_empty() {
+                    rt.found_log(&hpc, job, found);
+                }
+            }
+            let problem = match &files {
+                Some(_) => None,
+                None if hpc != OWN_ID && master_gone(&o.stderr) => {
+                    lost_master(rt, &hpc, now);
+                    Some("The connection closed before the log was read.".to_string())
+                }
+                None if o.timed_out => Some("Reading the log took too long.".to_string()),
                 None => {
-                    // Slurm forgets a job minutes after it ends; its default
-                    // log name in its folder is the best guess left, and is
-                    // shown as a guess (an array's tasks each have their own).
-                    let j = jobs(cx, &hpc);
-                    let known = j
-                        .finished
-                        .iter()
-                        .find(|f| &f.id == job)
-                        .map(|f| (f.workdir.clone(), f.array.is_some()))
-                        .or_else(|| {
-                            j.queue
-                                .iter()
-                                .find(|q| &q.id == job)
-                                .map(|q| (q.workdir.clone(), q.array.is_some()))
-                        })
-                        .filter(|(d, _)| d.starts_with('/'));
-                    match known {
-                        Some((dir, array)) => Found {
-                            path: log_guess(&dir, job, array),
-                            guess: true,
-                            at: now,
-                        },
-                        None => Found {
-                            path: String::new(),
-                            guess: false,
-                            at: now,
-                        },
-                    }
+                    let (head, detail) = ssh::plain_error(&o.stderr);
+                    Some(match detail {
+                        Some(d) => format!("The log could not be read ({head} {d})"),
+                        None if head.is_empty() => "The log could not be read.".to_string(),
+                        None => format!("The log could not be read: {head}"),
+                    })
                 }
             };
-            rt.found_log(&hpc, job, found);
+            let mut files = files.unwrap_or_default();
+            let problem = problem.or_else(|| {
+                files.is_empty().then(|| {
+                    format!(
+                        "Slurm no longer knows job {job}, and the folder it ran in is not known here, so its log can't be found."
+                    )
+                })
+            });
+            files.truncate(2);
+            save_tail(
+                cx,
+                &hpc,
+                job,
+                Tail {
+                    at: now,
+                    files,
+                    problem,
+                },
+            );
         }
     }
 }
 
-/// Slurm's default log name for a job in `dir`: `slurm-<id>.out`, and for
-/// an array `slurm-<id>_<task>.out` (one per task).
-pub fn log_guess(dir: &str, job: &str, array: bool) -> String {
-    let dir = dir.trim_end_matches('/');
-    if array && !job.contains('_') {
-        format!("{dir}/slurm-{job}_*.out")
-    } else {
-        format!("{dir}/slurm-{job}.out")
-    }
+/// The folder a job ran in, as the last read listed it (`""`: not known),
+/// and whether it is a whole array.
+fn job_dir(cx: &Context, hpc: &str, job: &str) -> (String, bool) {
+    let j = jobs(cx, hpc);
+    j.finished
+        .iter()
+        .find(|f| f.id == job)
+        .map(|f| (f.workdir.clone(), f.array.is_some()))
+        .or_else(|| {
+            j.queue
+                .iter()
+                .find(|q| q.id == job)
+                .map(|q| (q.workdir.clone(), q.array.is_some()))
+        })
+        .unwrap_or_default()
 }
 
 fn digest_read(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: &Outcome, hpc: &str) {
@@ -774,6 +831,7 @@ fn digest_read(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: &Outcome, hpc: &str
                 if !(sa.jobs.is_empty() && !sa.errors.is_empty()) {
                     j.finished = sa.jobs;
                     j.finished_ms = Some(now);
+                    j.settle_seen(SEEN_MAX);
                 }
                 if j.problem.is_none() && !sa.accounting_off {
                     if let Some(e) = sa.errors.first() {
@@ -851,7 +909,8 @@ fn pump(c: &mut Ctx, rt: &mut Runtime) {
             Step::Connect { .. }
             | Step::Disconnect { .. }
             | Step::Cancel { .. }
-            | Step::Log { .. } => "user",
+            | Step::Log { .. }
+            | Step::Tail { .. } => "user",
             _ => "background",
         };
         if let Err(why) = start(c, rt, step.clone(), true, priority) {
@@ -928,6 +987,43 @@ fn outcome_ready(cx: &Context, job: &str) -> bool {
 
 // ---------------------------------------------------------------- rows
 
+/// The logs read of an HPC, read from disk only when one is open there.
+fn open_tails(c: &Ctx, rt: &Runtime, hpc: &str) -> Tails {
+    if rt.ui.logs_open.contains_key(hpc) {
+        tails(c.cx, hpc)
+    } else {
+        Tails::new()
+    }
+}
+
+/// The open log of `hpc` is being found or read.
+fn log_busy(rt: &Runtime, hpc: &str) -> bool {
+    let Some(job) = rt.ui.logs_open.get(hpc) else {
+        return false;
+    };
+    let mine = |s: &Step| match s {
+        Step::Log { hpc: h, job: j } | Step::Tail { hpc: h, job: j } => h == hpc && j == job,
+        _ => false,
+    };
+    rt.flights.iter().any(|f| mine(&f.step)) || rt.pending.iter().any(mine)
+}
+
+/// Find and read a job's log now (a person waits for it): a job of its
+/// own beside the chain, else next in it.
+fn read_log(c: &Ctx, rt: &mut Runtime, step: Step) {
+    let already = rt.flights.iter().any(|f| f.step == step) || rt.pending.contains(&step);
+    if already {
+        return;
+    }
+    if rt.room(1) {
+        if let Err(why) = start(c, rt, step.clone(), false, "user") {
+            rt.ui.message = Some(why);
+        }
+    } else {
+        rt.enqueue(step);
+    }
+}
+
 fn rows(c: &Ctx, rt: &mut Runtime) -> Vec<Row> {
     let mut out = Vec::new();
     if c.own.slurm {
@@ -946,6 +1042,9 @@ fn rows(c: &Ctx, rt: &mut Runtime) -> Vec<Row> {
             project: project_note(c.cx, OWN_ID),
             jobs: jobs(c.cx, OWN_ID),
             logs: rt.logs_of(OWN_ID),
+            tails: open_tails(c, rt, OWN_ID),
+            log_open: rt.ui.logs_open.get(OWN_ID).cloned(),
+            log_busy: log_busy(rt, OWN_ID),
             terminal: String::new(),
             problem: live.problem.clone(),
             detail: live.detail.clone(),
@@ -975,6 +1074,9 @@ fn rows(c: &Ctx, rt: &mut Runtime) -> Vec<Row> {
                 Jobs::default()
             },
             logs: rt.logs_of(&h.id),
+            tails: open_tails(c, rt, &h.id),
+            log_open: rt.ui.logs_open.get(&h.id).cloned(),
+            log_busy: log_busy(rt, &h.id),
             terminal: ssh::terminal_command(&h.host),
             problem: live.problem.clone(),
             detail: live.detail.clone(),
@@ -1012,6 +1114,7 @@ fn refresh_view(c: &Ctx, rt: &mut Runtime) {
     let stamp = stamp_of(c, rt);
     if stamp != rt.stamp {
         rt.stamp = stamp;
+        rt.invalidated_ms = c.now;
         platform::invalidate(c.cx, VIEW);
     }
 }
@@ -1068,8 +1171,27 @@ fn render_view(c: &mut Ctx, rt: &mut Runtime) -> Value {
     pump(c, rt);
     let s = screen_of(c, rt, c.now);
     let tree = view::screen(&s);
+    // The finished jobs drawn as new now, seen once the view is next opened.
+    for row in &s.rows {
+        let mut j = row.jobs.clone();
+        if j.set_drawn(view::drawn_new(row, &s.workspace)) {
+            save_jobs(c.cx, &row.id, &j);
+        }
+    }
     rt.stamp = stamp_of(c, rt);
     tree
+}
+
+/// The view was opened: what it last drew as new is seen now.
+fn see_what_was_drawn(c: &Ctx) {
+    let ids =
+        std::iter::once(OWN_ID.to_string()).chain(c.project.hpcs.iter().map(|h| h.id.clone()));
+    for id in ids {
+        let mut j = jobs(c.cx, &id);
+        if j.seen_what_was_drawn(SEEN_MAX) {
+            save_jobs(c.cx, &id, &j);
+        }
+    }
 }
 
 fn payload_str<'a>(p: &'a Value, key: &str) -> &'a str {
@@ -1137,6 +1259,7 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
                 rt.pending.retain(|s| s.hpc() != hpc);
                 let prefix = format!("{hpc}/");
                 rt.logs.retain(|k, _| !k.starts_with(&prefix));
+                rt.ui.logs_open.remove(&hpc);
             }
         }
         "edit" => {
@@ -1227,7 +1350,30 @@ fn act(c: &mut Ctx, rt: &mut Runtime, action: &str, p: &Value) -> Result<(), Str
             if !slurm::valid_job_id(&job) {
                 return Err(format!("{job} is not a Slurm job id"));
             }
-            rt.enqueue(Step::Log { hpc, job });
+            // One open log a card: this one replaces any other.
+            rt.ui.logs_open.insert(hpc.clone(), job.clone());
+            read_log(c, rt, Step::Log { hpc, job });
+        }
+        "log-refresh" => {
+            let job = payload_str(p, "job").to_string();
+            if !slurm::valid_job_id(&job) {
+                return Err(format!("{job} is not a Slurm job id"));
+            }
+            rt.ui.logs_open.insert(hpc.clone(), job.clone());
+            // Where it is, once Slurm said so, needs no asking again.
+            let known = rt
+                .logs
+                .get(&format!("{hpc}/{job}"))
+                .is_some_and(|f| !f.path.is_empty() && !f.guess && f.task.is_empty());
+            let step = if known {
+                Step::Tail { hpc, job }
+            } else {
+                Step::Log { hpc, job }
+            };
+            read_log(c, rt, step);
+        }
+        "log-close" => {
+            rt.ui.logs_open.remove(&hpc);
         }
         "accept" | "decline" => {
             let id = p.get("request").and_then(Value::as_u64).unwrap_or(0);
@@ -1324,7 +1470,12 @@ fn jobs_answer(c: &Ctx, rt: &mut Runtime, args: &Value, note: &str) -> ToolResul
     }
     let today = row.today(c.now);
     match args.get("job").and_then(Value::as_str) {
-        Some(id) => ToolResult::text(agent::job_text(row, id.trim(), c.now, &today)),
+        Some(id) => {
+            // What was read of its log, open in the view or not.
+            let mut row = row.clone();
+            row.tails = tails(c.cx, &row.id);
+            ToolResult::text(agent::job_text(&row, id.trim(), c.now, &today))
+        }
         None => {
             let ws = platform::roots(c.cx).workspace;
             ToolResult::text(agent::jobs_text(row, c.now, &today, &ws, note))
@@ -1481,6 +1632,27 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
             let read = Step::Read {
                 hpc: row.id.clone(),
             };
+            // One job: its log's end, read now (with the queue when due).
+            let asked = args.get("job").and_then(Value::as_str).map(str::trim);
+            if let Some(job) = asked {
+                if row.readable() {
+                    let mut steps = Vec::new();
+                    if live.read_due(c.now) {
+                        steps.push(read.clone());
+                    }
+                    steps.push(Step::Log {
+                        hpc: row.id.clone(),
+                        job: job.to_string(),
+                    });
+                    if let Some(w) = start_direct(c, rt, steps) {
+                        remember_wait(rt, &w, args);
+                        return ToolResult::wait(
+                            w,
+                            "Reading the job's log; call slurm_jobs again in a moment.",
+                        );
+                    }
+                }
+            }
             if row.own() {
                 if live.read_due(c.now) {
                     if let Some(job) = start_direct(c, rt, vec![read]) {
@@ -1665,12 +1837,16 @@ impl Plugin for HpcPlugin {
         answer
     }
 
-    fn render(cx: Context, view: &str, _args: Value) -> Result<Value, String> {
+    fn render(cx: Context, view: &str, args: Value) -> Result<Value, String> {
         if view != VIEW {
             return Err(format!("no such view {view}"));
         }
         let mut c = ctx(&cx);
         let mut rt = runtime(&cx);
+        let fresh = rt.opened_afresh(c.now, args["width"].as_str().unwrap_or(""));
+        if fresh {
+            see_what_was_drawn(&c);
+        }
         let tree = render_view(&mut c, &mut rt);
         save_runtime(&cx, &mut rt);
         Ok(tree)
@@ -1738,17 +1914,5 @@ impl Plugin for HpcPlugin {
         refresh_view(&c, &mut rt);
         save_runtime(&cx, &mut rt);
         line
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn log_guesses_name_an_arrays_tasks() {
-        assert_eq!(log_guess("/w/p/", "77", false), "/w/p/slurm-77.out");
-        assert_eq!(log_guess("/w/p", "77", true), "/w/p/slurm-77_*.out");
-        assert_eq!(log_guess("/w/p", "77_3", true), "/w/p/slurm-77_3.out");
     }
 }
