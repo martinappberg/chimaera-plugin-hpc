@@ -398,13 +398,19 @@ pub fn marker(seed: u64) -> String {
 
 /// The batched read of an HPC: the shared note with its POSIX `cksum`, the
 /// HPC's clock offset, whether Slurm is there, the user's queue and the
-/// last two days' finished jobs, each after a marker line. `/etc/profile`
-/// first (quietly, with no stdin), so Slurm put on the PATH by a profile or
-/// a module system is found. sacct lists oldest first: its newest lines are
+/// last two days' finished jobs, each after a marker line. Where squeue is
+/// not on the PATH, the PATH of a login shell is borrowed first (bash's, else
+/// `/etc/profile` sourced in a subshell), so Slurm put there by a profile or
+/// a module system is found. Never sourced in the script's own shell: a
+/// profile written for bash ends a POSIX `sh` at its first bash-only line
+/// (seen on a real cluster: the read exited 2 before printing anything). sacct lists oldest first: its newest lines are
 /// kept. One line, no single quotes. Sent on stdin to [`READ_COMMAND`].
 pub fn read_script(marker: &str) -> String {
     format!(
-        "[ -r /etc/profile ] && . /etc/profile </dev/null >/dev/null 2>&1; \
+        "command -v squeue >/dev/null 2>&1 || {{ \
+         P=$(bash -lc \"printf \\\"\\\\n%s\\\" \\\"\\$PATH\\\"\" </dev/null 2>/dev/null | tail -n 1); \
+         [ -n \"$P\" ] || P=$( ( . /etc/profile >/dev/null 2>&1; printf %s \"$PATH\" ) </dev/null 2>/dev/null ); \
+         [ -n \"$P\" ] && PATH=\"$P\"; }}; \
          M=\"{marker}\"; echo \"$M begin $(date +%z)\"; f=\"$HOME/.chimaera/hpc-about.md\"; \
          if [ -f \"$f\" ]; then set -- $(cksum < \"$f\"); echo \"$M about $1:$2\"; head -c 65537 \"$f\"; echo; \
          else echo \"$M about none\"; fi; \
@@ -690,7 +696,8 @@ mod tests {
         assert!(read.ends_with('\n') && !read.contains('\''));
         assert!(read.contains("-S now-2days"));
         assert!(read.contains("tail -n 20000"));
-        assert!(read.starts_with("[ -r /etc/profile ] && . /etc/profile </dev/null"));
+        assert!(read.starts_with("command -v squeue >/dev/null 2>&1 || {"));
+        assert!(!read.contains("&& . /etc/profile"));
         let write = write_script(&m, "3015617425:6");
         assert!(!write.contains('\n') && !write.contains('\''));
         assert!(write.contains("E=\"3015617425:6\""));
