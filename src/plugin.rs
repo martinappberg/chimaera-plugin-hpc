@@ -35,8 +35,6 @@ const ERR_CAP: u32 = 64 << 10;
 /// Why a step did not start, when that is no problem to show.
 const NOT_DUE: &str = "not due";
 const NOTHING: &str = "nothing to write";
-/// Why a Connect did not start as a job: the host has a proxy.
-const PROXIED: &str = "proxied";
 
 // ---------------------------------------------------------------- storage
 
@@ -138,6 +136,9 @@ struct Spec {
     stdin: Option<String>,
     wall_s: u64,
     label: String,
+    /// ssh may ask the user (in the view's `signin` node) and leave its
+    /// master running after the job: the user's Connect only.
+    asks_and_keeps: bool,
 }
 
 fn spec(program: &'static str, args: Vec<String>, wall_s: u64, label: String) -> Spec {
@@ -147,22 +148,23 @@ fn spec(program: &'static str, args: Vec<String>, wall_s: u64, label: String) ->
         stdin: None,
         wall_s,
         label,
+        asks_and_keeps: false,
     }
 }
 
-/// The user's Connect as a job. The one place that knows how a master is
-/// opened: when the host can keep a job's process alive past the job (and
-/// unlimited), this is what changes.
-fn connect_spec(host: &str, name: &str) -> Spec {
-    // Today the master inherits the job's CPU limit (its wall time plus
-    // 30 s) and its nice level, so the longest wall time gives it the most
-    // room; agents are told it is for commands and small copies.
-    spec(
+/// The user's Connect as a job, for every host (one through ProxyJump
+/// too): ssh may ask in the view (`ask`), and the master it leaves, with
+/// its proxy, stays outside the job's limits (`keep`). Five minutes: room
+/// to find a code on a phone.
+fn connect_spec(host: &str, name: &str, path: &str) -> Spec {
+    let mut s = spec(
         "ssh",
-        ssh::connect_args(host),
-        600,
+        ssh::connect_args(host, path),
+        300,
         format!("Connecting to {name}"),
-    )
+    );
+    s.asks_and_keeps = true;
+    s
 }
 
 struct Ctx<'a> {
@@ -248,11 +250,13 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
         }
         Step::Connect { hpc } => {
             let (host, name) = c.host_of(hpc)?;
-            if rt.live(hpc).resolved.as_ref().is_some_and(|r| r.proxied) {
-                return Err(PROXIED.into());
-            }
-            rt.live(hpc).connect = Some(Connecting::Running);
-            connect_spec(&host, &name)
+            let live = rt.live(hpc);
+            // The literal socket path when the hash is known: then reads can
+            // name it exactly even for a host behind a ProxyJump.
+            let r = live.resolved.clone().unwrap_or_default();
+            let path = ssh::socket(Master::Own, &r).unwrap_or_else(|| ssh::OWN_PATTERN.into());
+            live.connect = Some(Connecting::Running);
+            connect_spec(&host, &name, &path)
         }
         Step::Disconnect { hpc } => {
             let (host, name) = c.host_of(hpc)?;
@@ -386,6 +390,10 @@ fn start(
     });
     if let Some(stdin) = s.stdin {
         job["stdin"] = json!(stdin);
+    }
+    if s.asks_and_keeps {
+        job["ask"] = json!(true);
+        job["keep"] = json!(true);
     }
     let id = match platform::job_start(c.cx, &job) {
         Ok(id) => id,
@@ -574,13 +582,17 @@ fn digest(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: Outcome) {
                         live.connect = None;
                         live.problem = None;
                         live.detail = None;
-                        live.saw(Master::Own, true, now);
-                        rt.ui.message = Some(format!("Connected to {name}."));
-                        // The person just clicked Connect: reading follows.
-                        if rt.live(&hpc).resolved.is_none() {
+                        // ssh went to the background signed in: a check says
+                        // whether the master is there, and the person just
+                        // clicked Connect, so a read follows.
+                        if live.resolved.is_none() {
                             rt.enqueue(Step::Resolve { hpc: hpc.clone() });
                         }
-                        rt.enqueue(Step::Read { hpc: hpc.clone() });
+                        rt.enqueue(Step::Check {
+                            hpc: hpc.clone(),
+                            master: Master::Own,
+                            then_read: true,
+                        });
                     }
                     Connect::SignIn(why) => rt.live(&hpc).connect = Some(Connecting::SignIn(why)),
                     Connect::Failed(why) => {
@@ -864,16 +876,11 @@ fn not_started(c: &mut Ctx, rt: &mut Runtime, step: &Step, why: &str) {
             c.own.config_tried = true;
             save_own(c.cx, &c.own);
         }
-        Step::Connect { hpc } if why == PROXIED => {
-            let name = c.name_of(hpc);
-            // A master opened in a job dies with the job when its proxy is
-            // a child of it (measured): only a terminal can open this one.
-            rt.live(hpc).connect = Some(Connecting::SignIn(format!(
-                "{name} is reached through another host, so its connection is opened from a terminal."
-            )));
-        }
         Step::Connect { hpc } => {
-            rt.live(hpc).connect = Some(Connecting::Failed(format!("Could not start ssh: {why}")))
+            // The terminal way is what is left.
+            rt.live(hpc).connect = Some(Connecting::SignIn(format!(
+                "ssh could not start here ({why})."
+            )))
         }
         Step::Check { hpc, master, .. } => {
             let live = rt.live(hpc);
@@ -929,6 +936,7 @@ fn rows(c: &Ctx, rt: &mut Runtime) -> Vec<Row> {
             unreadable: false,
             checked_ms: Some(c.now),
             connecting: None,
+            connect_job: None,
             about: about(c.cx, OWN_ID),
             project: project_note(c.cx, OWN_ID),
             jobs: jobs(c.cx, OWN_ID),
@@ -948,6 +956,11 @@ fn rows(c: &Ctx, rt: &mut Runtime) -> Vec<Row> {
             master: live.master(),
             unreadable: live.master().is_some() && live.read_socket().is_none(),
             checked_ms: live.checked_ms,
+            connect_job: rt
+                .flights
+                .iter()
+                .find(|f| f.step == Step::Connect { hpc: h.id.clone() })
+                .map(|f| f.job.clone()),
             connecting: live.connect.clone(),
             about: about(c.cx, &h.id),
             project: project_note(c.cx, &h.id),
@@ -982,12 +995,9 @@ fn stamp_of(c: &Ctx, rt: &mut Runtime) -> String {
     util::fingerprint(&view::screen(&s).to_string())
 }
 
-/// Tell windows to draw the view again, only when what it shows changed,
-/// and never while a person edits a note (a redraw resets the field).
+/// Tell windows to draw the view again, only when what it shows changed
+/// (the host keeps a form field's typed text across a redraw).
 fn refresh_view(c: &Ctx, rt: &mut Runtime) {
-    if rt.ui.editing_now(c.now) {
-        return;
-    }
     let stamp = stamp_of(c, rt);
     if stamp != rt.stamp {
         rt.stamp = stamp;
@@ -1545,12 +1555,7 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
             let live = rt.live(&row.id).clone();
             if let Some((m, path)) = live.read_socket() {
                 let cmd = ssh::agent_command(m, &path, row.host.as_deref().unwrap_or(""));
-                let mut text = format!("{} is connected. Use: {cmd}", row.name);
-                if m == Master::Own {
-                    text.push('\n');
-                    text.push_str(agent::OWN_MASTER_NOTE.trim_end());
-                }
-                return ToolResult::text(text);
+                return ToolResult::text(format!("{} is connected. Use: {cmd}", row.name));
             }
             if live.socket().is_some() {
                 return ToolResult::text(unusable(&row.name));
@@ -1564,7 +1569,7 @@ fn call(c: &mut Ctx, rt: &mut Runtime, name: &str, args: &Value) -> ToolResult {
                 }
                 Some(Connecting::SignIn(why)) => {
                     return ToolResult::text(format!(
-                        "The user agreed, but {why} They type any password or code themselves: suggest they run this in a terminal they can see, then press Check again in the HPC view:\n{}\nNever type a password or code for them.",
+                        "{why} The user can press Connect again in the HPC view, where ssh asks them to sign in, or run this in a terminal they can see and then press Check again:\n{}\nNever type a password or code for them.",
                         row.terminal
                     ));
                 }

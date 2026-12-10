@@ -41,6 +41,8 @@ pub struct Row {
     /// When the connection was last checked; None: not yet.
     pub checked_ms: Option<u64>,
     pub connecting: Option<Connecting>,
+    /// The Connect job on its way: its `signin` node shows ssh's question.
+    pub connect_job: Option<String>,
     pub about: About,
     pub project: String,
     pub jobs: Jobs,
@@ -107,7 +109,7 @@ pub fn state_words(row: &Row) -> &'static str {
     if row.own() {
         "this project runs here"
     } else if matches!(row.connecting, Some(Connecting::Running)) {
-        "connecting"
+        "signing in"
     } else if row.master.is_some() {
         "connected"
     } else if row.checked_ms.is_some() {
@@ -154,8 +156,8 @@ fn controls(row: &Row, ui: &Ui) -> Value {
     if !row.own() {
         match (&row.connecting, row.master) {
             (Some(Connecting::Running), _) => {
-                left.push(json!({"type": "status", "text": "Connecting", "state": "busy"}));
-                left.push(button("Stop", "connect-stop", p.clone()));
+                left.push(json!({"type": "status", "text": "Signing in…", "state": "busy"}));
+                left.push(button("Cancel", "connect-stop", p.clone()));
             }
             (_, Some(Master::Own)) => left.push(button("Disconnect", "disconnect", p.clone())),
             (_, Some(_)) => left.push(quiet("opened elsewhere")),
@@ -181,18 +183,38 @@ fn controls(row: &Row, ui: &Ui) -> Value {
     json!({"type": "row", "align": "between", "children": children})
 }
 
+/// Signing in from a terminal: the same connection, opened where the
+/// user types. The `signin` node's fallback, and the way out when a
+/// sign-in here did not finish.
+fn terminal_way(row: &Row) -> Value {
+    json!({"type": "stack", "gap": "small", "children": [
+        quiet("Or sign in from a terminal, then Check again:"),
+        {"type": "code", "text": row.terminal, "language": "sh"},
+        {"type": "row", "gap": "small", "children": [
+            button("Copy", "copy", json!({"text": row.terminal})),
+            button("Check again", "check", json!({"hpc": row.id})),
+        ]},
+    ]})
+}
+
 fn connect_help(row: &Row) -> Option<Value> {
     let p = json!({"hpc": row.id});
     match &row.connecting {
+        // ssh's question (a password, a code, a host key) shows here while
+        // it asks; the answer goes to ssh only.
+        Some(Connecting::Running) => row.connect_job.as_ref().map(|job| {
+            json!({"type": "signin", "job": job,
+                "label": format!("Sign in to {}", row.name),
+                "fallback": terminal_way(row)})
+        }),
         Some(Connecting::SignIn(why)) => Some(json!({
         "type": "stack", "gap": "small", "children": [
-            {"type": "callout", "tone": "warn", "title": why,
-             "text": "Run this in a terminal and sign in there, then Check again. Nothing is installed on the HPC.",
-             "actions": [
-                button("Copy", "copy", json!({"text": row.terminal})),
-                button("Check again", "check", p),
-             ]},
-            {"type": "code", "text": row.terminal, "language": "sh"},
+            {"type": "callout", "tone": "warn", "text": why, "actions": [
+                {"type": "button", "label": "Connect again", "action": "connect",
+                 "payload": p, "tone": "accent"},
+            ]},
+            {"type": "section", "title": "Sign in from a terminal", "collapsed": true,
+             "children": [terminal_way(row)]},
         ]})),
         Some(Connecting::Failed(why)) => Some(json!({
             "type": "callout", "tone": "bad", "text": why,
@@ -201,9 +223,8 @@ fn connect_help(row: &Row) -> Option<Value> {
     }
 }
 
-/// One note: read-only with Edit, or a form while it is edited. A redraw
-/// would reset a field being typed in, so the glue holds redraws while a
-/// note is in edit mode.
+/// One note: read-only with Edit, or a form while it is edited (the host
+/// keeps a field's typed text when the view is drawn again).
 fn note(row: &Row, ui: &Ui, which: &str, label: &str, value: &str, placeholder: &str) -> Value {
     let p = json!({"hpc": row.id, "note": which});
     let editing = ui
@@ -639,7 +660,7 @@ mod tests {
             kind: Kind::Slurm,
             checked_ms: Some(1),
             connecting: Some(Connecting::SignIn(
-                "gpu-cluster needs your password or a code.".into(),
+                "The sign-in to gpu-cluster did not finish.".into(),
             )),
             terminal: crate::ssh::terminal_command("gpu-cluster"),
             ..Row::default()
@@ -675,6 +696,33 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn a_connect_on_its_way_shows_its_sign_in() {
+        let row = Row {
+            id: "gpu".into(),
+            name: "gpu-cluster".into(),
+            host: Some("gpu-cluster".into()),
+            checked_ms: Some(1),
+            connecting: Some(Connecting::Running),
+            connect_job: Some("j-1".into()),
+            terminal: crate::ssh::terminal_command("gpu-cluster"),
+            ..Row::default()
+        };
+        let t = screen(&screen_with(vec![row], Ui::default()));
+        let mut signin = None;
+        walk(&t, &mut |v| {
+            if v["type"] == "signin" {
+                signin = Some(v.clone());
+            }
+        });
+        let signin = signin.expect("a signin node");
+        assert_eq!(signin["job"], "j-1");
+        assert!(signin["fallback"].to_string().contains("-fN gpu-cluster"));
+        let text = t.to_string();
+        assert!(text.contains("Signing in…") && text.contains("connect-stop"));
+        check(&t);
     }
 
     #[test]
@@ -748,6 +796,7 @@ mod tests {
             "textfield" => &[("label", true), ("name", true)],
             "form" => &[("action", true)],
             "keyvalue" => &[("items", false)],
+            "signin" => &[("job", true)],
             other => panic!("{at}: unexpected node {other}"),
         };
         for (prop, string) in need {
@@ -784,6 +833,9 @@ mod tests {
                     host_check(a, &format!("{at}.a"), depth + 1, problems);
                 }
             }
+        }
+        if kind == "signin" {
+            host_check(&v["fallback"], &format!("{at}.f"), depth + 1, problems);
         }
         if kind == "callout" {
             for a in v["actions"].as_array().into_iter().flatten() {
@@ -889,6 +941,8 @@ mod tests {
                 master,
                 unreadable,
                 checked_ms: (i != 6).then_some(1),
+                connect_job: matches!(connecting, Some(Connecting::Running))
+                    .then(|| "job-7".to_string()),
                 connecting,
                 jobs: if i % 2 == 0 {
                     jobs.clone()

@@ -32,8 +32,6 @@ pub const PENDING_MAX: usize = 3 * HPCS_MAX + 8;
 pub const FLIGHTS_MAX: usize = 4;
 /// Log paths kept, across every HPC.
 pub const LOGS_MAX: usize = 50;
-/// A note being edited holds off redraws for at most this long.
-pub const EDIT_HOLD_MS: u64 = 15 * 60_000;
 /// A job not heard of for this long is given up on (its event was lost).
 pub const FLIGHT_STALE_MS: u64 = 15 * 60_000;
 
@@ -497,19 +495,10 @@ pub struct Ui {
     /// Extra pages of jobs shown for the open HPC.
     #[serde(default)]
     pub more: u32,
-    /// A note being edited: (hpc, `about` or `project`, since when). While
-    /// it is, nothing redraws the view by itself (a redraw resets a field).
+    /// A note being edited: (hpc, `about` or `project`, since when). Notes
+    /// are read-only until Edit, so a glance never meets an open field.
     #[serde(default)]
     pub editing: Option<(String, String, u64)>,
-}
-
-impl Ui {
-    /// Whether a person is editing a note now.
-    pub fn editing_now(&self, now: u64) -> bool {
-        self.editing
-            .as_ref()
-            .is_some_and(|(_, _, at)| now.saturating_sub(*at) < EDIT_HOLD_MS)
-    }
 }
 
 /// The runtime (memory state).
@@ -978,14 +967,5 @@ mod tests {
         assert!(!no_slurm(None, ""), "a timeout");
         assert!(!no_slurm(Some(1), "slurm_load_ctl_conf error"));
         assert!(!no_slurm(None, "too many jobs waiting; try again"));
-    }
-
-    #[test]
-    fn an_edit_holds_redraws_for_a_while_only() {
-        let mut ui = Ui::default();
-        assert!(!ui.editing_now(5));
-        ui.editing = Some(("here".into(), "about".into(), 1000));
-        assert!(ui.editing_now(1000 + EDIT_HOLD_MS - 1));
-        assert!(!ui.editing_now(1000 + EDIT_HOLD_MS));
     }
 }

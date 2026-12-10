@@ -147,19 +147,19 @@ pub fn check_args(master: Master, r: &Resolved, host: &str) -> Vec<String> {
     a
 }
 
-/// The user's Connect: opens this plugin's master and returns. `BatchMode`:
-/// a host that wants a password or a code fails at once instead of
-/// waiting for an answer no one can give.
-pub fn connect_args(host: &str) -> Vec<String> {
+/// The user's Connect: opens this plugin's master on `path` and goes to
+/// the background once signed in (`-fN`), so the job ends with status 0
+/// and the master stays (a `keep` job). No `BatchMode`: the job may ask,
+/// and ssh's password, code or host-key question is shown in the view.
+pub fn connect_args(host: &str, path: &str) -> Vec<String> {
     let mut a = Vec::new();
     for o in [
-        "BatchMode=yes".to_string(),
         // A `RemoteCommand` or `RequestTTY` in the user's config would turn
         // this into an interactive session or refuse the command.
-        "RemoteCommand=none".into(),
+        "RemoteCommand=none".to_string(),
         "RequestTTY=no".into(),
-        "ControlMaster=auto".into(),
-        format!("ControlPath={OWN_PATTERN}"),
+        "ControlMaster=yes".into(),
+        format!("ControlPath={path}"),
         format!("ControlPersist={PERSIST}"),
         "ConnectTimeout=15".into(),
         "ServerAliveInterval=15".into(),
@@ -168,7 +168,7 @@ pub fn connect_args(host: &str) -> Vec<String> {
         a.push("-o".into());
         a.push(o);
     }
-    a.extend(["--".into(), host.into(), "true".into()]);
+    a.extend(["-fN".into(), "--".into(), host.into()]);
     a
 }
 
@@ -318,8 +318,8 @@ pub fn classify_check(exit: Option<i32>, stderr: &str) -> Check {
 #[derive(Debug, PartialEq)]
 pub enum Connect {
     Connected,
-    /// It needs the user at a terminal: a password, a code, or a host key
-    /// to confirm the first time.
+    /// The sign-in did not finish (a wrong password, a cancel, a host key
+    /// not accepted): try again, or sign in from a terminal.
     SignIn(String),
     Failed(String),
 }
@@ -335,9 +335,7 @@ pub fn classify_connect(exit: Option<i32>, timed_out: bool, stderr: &str, host: 
         ));
     }
     if s.contains("Host key verification failed") || s.contains("No ED25519 host key is known") {
-        return Connect::SignIn(format!(
-            "ssh doesn't know {host}'s host key yet: confirm it once in a terminal."
-        ));
+        return Connect::SignIn(format!("{host}'s host key was not accepted."));
     }
     if s.contains("Permission denied")
         || s.contains("Too many authentication failures")
@@ -345,10 +343,12 @@ pub fn classify_connect(exit: Option<i32>, timed_out: bool, stderr: &str, host: 
         || s.contains("keyboard-interactive")
         || s.contains("Authentications that can continue")
     {
-        return Connect::SignIn(format!("{host} needs your password or a code."));
+        return Connect::SignIn(format!("The sign-in to {host} did not finish."));
     }
     if timed_out {
-        return Connect::Failed(format!("{host} did not answer in time."));
+        // ssh's own ConnectTimeout ends a silent host long before the job's
+        // wall time: this is a question nobody answered.
+        return Connect::SignIn(format!("The sign-in to {host} took too long."));
     }
     if s.contains("Could not resolve hostname") {
         return Connect::Failed(format!(
@@ -529,11 +529,12 @@ mod tests {
                 "alpha"
             ]
         );
-        let c = connect_args("alpha");
-        assert_eq!(&c[c.len() - 3..], ["--", "alpha", "true"]);
+        let c = connect_args("alpha", "~/.ssh/chpc-abc");
+        assert_eq!(&c[c.len() - 3..], ["-fN", "--", "alpha"]);
+        assert!(!c.contains(&"BatchMode=yes".to_string()), "it may ask");
         for o in [
-            "BatchMode=yes",
-            "ControlPath=~/.ssh/chpc-%C",
+            "ControlMaster=yes",
+            "ControlPath=~/.ssh/chpc-abc",
             "RemoteCommand=none",
             "RequestTTY=no",
         ] {
@@ -624,7 +625,7 @@ mod tests {
             Connect::Connected
         );
         assert!(
-            matches!(c("u@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\n"), Connect::SignIn(m) if m.contains("password"))
+            matches!(c("u@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\n"), Connect::SignIn(m) if m.contains("did not finish"))
         );
         assert!(
             matches!(c("Host key verification failed.\n"), Connect::SignIn(m) if m.contains("host key"))
@@ -645,7 +646,7 @@ mod tests {
             matches!(c("unix_listener: path \"/x\" too long for Unix domain socket\n"), Connect::Failed(m) if m.contains("too long"))
         );
         assert!(
-            matches!(classify_connect(None, true, "", "alpha"), Connect::Failed(m) if m.contains("in time"))
+            matches!(classify_connect(None, true, "", "alpha"), Connect::SignIn(m) if m.contains("too long"))
         );
         assert!(matches!(c(""), Connect::Failed(m) if m == "ssh to alpha failed."));
         // An unknown line never becomes the headline.

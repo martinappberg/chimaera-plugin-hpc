@@ -163,12 +163,10 @@ pub fn list_text(rows: &[(Row, Option<String>)], now: u64) -> String {
             (path, path.as_deref().and_then(|p| command(row, p)))
         {
             out.push_str(&format!("ssh: {cmd}\n"));
-            match row.master {
-                Some(Master::Own) => out.push_str(OWN_MASTER_NOTE),
-                Some(Master::App) => out.push_str(&format!(
+            if row.master != Some(Master::User) {
+                out.push_str(&format!(
                     "For scp or rsync, use the same socket: scp -o ControlPath={path} -o ControlMaster=no -o ProxyCommand=false … or rsync -e \"ssh -S {path} -o ControlMaster=no -o ProxyCommand=false\" …\n"
-                )),
-                _ => {}
+                ));
             }
         } else if row.master.is_some() {
             out.push_str(
@@ -191,12 +189,6 @@ pub fn list_text(rows: &[(Row, Option<String>)], now: u64) -> String {
     out.push_str("\nAdd what the next chat should know with hpc_note.");
     out
 }
-
-/// What agents are told about a connection this plugin opened in a job:
-/// the host limits that process (CPU time, priority), so it carries
-/// commands and small copies, not bulk transfers. Kept in one place so it
-/// changes with the host's job `keep` flag.
-pub const OWN_MASTER_NOTE: &str = "This connection is for commands and small copies only: it was opened by the HPC view, which limits it, and a large scp or rsync through it can cut it off. For big transfers, ask the user to run them in their own terminal.\n";
 
 const LINES_SHOWN: usize = 60;
 
@@ -445,9 +437,9 @@ mod tests {
         assert!(t.contains(
             "ssh: ssh -S ~/.ssh/chpc-abc -o ControlMaster=no -o BatchMode=yes -o ProxyCommand=false gpu-cluster"
         ));
-        // No bulk-transfer hint for a connection opened in a job.
-        assert!(t.contains("commands and small copies only"));
-        assert!(!t.contains("rsync -e"));
+        assert!(t.contains(
+            "rsync -e \"ssh -S ~/.ssh/chpc-abc -o ControlMaster=no -o ProxyCommand=false\""
+        ));
         assert!(t.contains("Account: lab-gpu"));
         assert!(t.contains("Not connected: there is no command for it"));
         assert!(t.contains("run Slurm commands directly"));
