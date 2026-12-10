@@ -392,7 +392,8 @@ fn spec_for(c: &Ctx, rt: &mut Runtime, step: &Step, marker: &str) -> Result<Spec
                 }
                 _ => {
                     let (dir, array) = job_dir(c.cx, hpc, job);
-                    logs::log_script(marker, job, &dir, array)
+                    let j = jobs(c.cx, hpc);
+                    logs::log_script(marker, job, &dir, array, logs::remembered(&j.wheres, job))
                 }
             };
             let label = format!("Reading the log of job {job}");
@@ -799,6 +800,7 @@ fn digest_read(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: &Outcome, hpc: &str
     j.detail = None;
     let mut saw_squeue = false;
     let mut no_squeue = false;
+    let mut wheres = Vec::new();
     for s in &parts {
         match s.name.as_str() {
             "begin" => {
@@ -811,6 +813,7 @@ fn digest_read(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: &Outcome, hpc: &str
                 a.read(body, &s.arg, now);
             }
             "noslurm" => no_squeue = true,
+            "wheres" => wheres = logs::parse_squeue_logs(&s.body, now),
             "squeue" => {
                 saw_squeue = true;
                 let (queue, errors) = slurm::parse_squeue(&s.body);
@@ -859,6 +862,19 @@ fn digest_read(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: &Outcome, hpc: &str
             "squeue was not found on {name} this time (not on the PATH a plain shell gets); this is the last answer."
         ));
         j.detail = None;
+    }
+    if saw_squeue {
+        // Where jobs log, kept while they are listed: once Slurm forgets a
+        // job, this is the only place its own --output is known.
+        j.wheres.extend(wheres);
+        let listed: Vec<String> = j
+            .queue
+            .iter()
+            .map(|q| q.id.clone())
+            .chain(j.finished.iter().map(|f| f.id.clone()))
+            .collect();
+        let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
+        logs::bound_wheres(&mut j.wheres, &listed);
     }
     if saw_squeue || (no_squeue && known == Kind::Slurm) {
         save_jobs(cx, hpc, &j);

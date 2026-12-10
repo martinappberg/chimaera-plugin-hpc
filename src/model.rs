@@ -274,6 +274,9 @@ pub fn no_slurm(exit: Option<i32>, error: &str) -> bool {
 /// An HPC's last Slurm answer (`output:slurm/<id>.json`).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Jobs {
+    /// Where each listed job logs, as squeue said (`logs::SQUEUE_LOGS`).
+    #[serde(default)]
+    pub wheres: BTreeMap<String, crate::logs::Where>,
     /// When the queue was last read (ms).
     #[serde(default)]
     pub queue_ms: Option<u64>,

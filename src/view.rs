@@ -588,6 +588,9 @@ fn log_button(row: &Row, id: &str) -> Option<Value> {
 /// (a tree is refused past 256 KiB).
 const LOG_VIEW_BYTES: usize = 96 << 10;
 
+/// Lines of a log shown at once; the earlier ones open from a line above.
+const LOG_LINES_SHOWN: usize = 30;
+
 /// Characters of a log's path in its head line (the start gives way: the
 /// file's name is what tells logs apart). The full path is Copy path's tip.
 const LOG_PATH_MAX: usize = 48;
@@ -617,8 +620,9 @@ fn short_start(text: &str, max: usize) -> String {
 }
 
 /// The end of a job's log, under its row: a quiet head (where, when, and
-/// Refresh, Copy path, Open file, Close), then each file's last lines in a
-/// fenced block, or plainly why there are none. `budget`: bytes of log
+/// Refresh, Copy path, Open file; the row's Hide log closes it), then each
+/// file's last lines in a fenced block (the newest [`LOG_LINES_SHOWN`],
+/// earlier ones behind one closed line), or plainly why there are none. `budget`: bytes of log
 /// text this block may draw (the tree's cap is shared by every card).
 fn log_block(row: &Row, s: &Screen, job: &str, budget: usize) -> Value {
     let found = row.logs.get(job).filter(|f| !f.path.is_empty());
@@ -660,7 +664,6 @@ fn log_block(row: &Row, s: &Screen, job: &str, budget: usize) -> Value {
             );
         }
     }
-    head.push(small("Close", "log-close", json!({"hpc": row.id})));
     let mut out = vec![json!({"type": "row", "gap": "small", "children": head})];
     if let Some(f) = found {
         if !f.task.is_empty() {
@@ -703,7 +706,21 @@ fn log_block(row: &Row, s: &Screen, job: &str, budget: usize) -> Value {
                                 logs::size_words(f.size)
                             )));
                         }
-                        out.push(json!({"type": "markdown", "text": fenced(text)}));
+                        // The newest lines show; the rest open from one
+                        // quiet line above them, so a long log never takes
+                        // over the card.
+                        let all: Vec<&str> = text.lines().collect();
+                        let split = all.len().saturating_sub(LOG_LINES_SHOWN);
+                        if split > 0 {
+                            out.push(json!({"type": "section", "level": 2, "collapsed": true,
+                                "id": format!("log-{job}-earlier-{i}"),
+                                "title": format!("{split} earlier lines"),
+                                "children": [{"type": "markdown",
+                                    "text": fenced(&all[..split].join("\n"))}]}));
+                        }
+                        out.push(
+                            json!({"type": "markdown", "text": fenced(&all[split..].join("\n"))}),
+                        );
                     }
                     What::Empty => out.push(quiet(&logs::state_words(f))),
                     _ => out.push(trouble(&logs::state_words(f))),
@@ -1361,9 +1378,46 @@ mod tests {
             .map(|i| format!("line {i} {}\n", "x".repeat(60)))
             .collect();
         big.tails.get_mut("2").unwrap().files[0].text = huge;
-        let s = screen(&screen_with(vec![big], Ui::default())).to_string();
+        let s = screen(&screen_with(vec![big.clone()], Ui::default())).to_string();
         assert!(s.len() < 80_000, "{}", s.len());
         assert!(s.contains("line 3999 "));
+        // A long log: the newest 30 lines show, the rest behind one closed
+        // line above them; no second way to close.
+        let mut long = row.clone();
+        long.tails.get_mut("2").unwrap().files[0].text = (0..100)
+            .map(|i| format!("step {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let t = screen(&screen_with(vec![long], Ui::default()));
+        let mut block = Value::Null;
+        walk(&t, &mut |v| {
+            if v["id"] == "log-2" {
+                block = v.clone();
+            }
+        });
+        let kids = block["children"].as_array().unwrap();
+        let fold = kids
+            .iter()
+            .position(|k| k["id"] == "log-2-earlier-0")
+            .unwrap();
+        assert_eq!(kids[fold]["title"], "70 earlier lines");
+        assert_eq!(
+            (kids[fold]["level"].clone(), kids[fold]["collapsed"].clone()),
+            (json!(2), json!(true))
+        );
+        assert!(kids[fold]["children"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("step 69\n"));
+        let shown = kids[fold + 1]["text"].as_str().unwrap();
+        assert!(
+            shown.contains("step 70\n") && shown.contains("step 99") && !shown.contains("step 69")
+        );
+        assert!(kids[fold - 1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("The last 100 lines of 5.0 MB"));
+        assert!(!block.to_string().contains(r#""label":"Close""#));
     }
 
     #[test]

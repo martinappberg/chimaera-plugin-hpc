@@ -410,7 +410,8 @@ pub const PATH_PRELUDE: &str = "command -v squeue >/dev/null 2>&1 || { \
 
 /// The batched read of an HPC: the shared note with its POSIX `cksum`, the
 /// HPC's clock offset, whether Slurm is there, the user's queue and the
-/// last two days' finished jobs, each after a marker line. Where squeue is
+/// last two days' finished jobs, and where each queued job logs (squeue
+/// knows it only while the job is queued or runs), each after a marker line. Where squeue is
 /// not on the PATH, the PATH of a login shell is borrowed first (bash's, else
 /// `/etc/profile` sourced in a subshell), so Slurm put there by a profile or
 /// a module system is found. Never sourced in the script's own shell: a
@@ -424,9 +425,11 @@ pub fn read_script(marker: &str) -> String {
          else echo \"$M about none\"; fi; \
          if command -v squeue >/dev/null 2>&1; then u=\"${{USER:-$(id -un)}}\"; \
          echo \"$M squeue\"; squeue -h -u \"$u\" -o \"{q}\" </dev/null 2>&1 | head -n 5000; \
+         echo \"$M wheres\"; squeue -h -u \"$u\" -O \"{w}\" </dev/null 2>/dev/null | head -n 2000; \
          echo \"$M sacct\"; sacct -n -P -u \"$u\" -S now-2days -E now -o {a} </dev/null 2>&1 | tail -n 20000; \
          else echo \"$M noslurm\"; fi; echo \"$M end\"\n",
         q = crate::slurm::SQUEUE_FORMAT,
+        w = crate::logs::SQUEUE_LOGS,
         a = crate::slurm::SACCT_FIELDS,
     )
 }

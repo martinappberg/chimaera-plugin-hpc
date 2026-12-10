@@ -169,15 +169,23 @@ pub fn safe_path(p: &str) -> bool {
 /// a `found` part (`out=`, `err=`, `task=`, `guess=1`), then each file's
 /// end. `job` must pass [`crate::slurm::valid_job_id`]; Slurm's answers
 /// stay data in awk and quoted variables in the shell. On stdin to `sh -s`.
-pub fn log_script(marker: &str, job: &str, dir: &str, array: bool) -> String {
+pub fn log_script(
+    marker: &str,
+    job: &str,
+    dir: &str,
+    array: bool,
+    known: Option<&Where>,
+) -> String {
     debug_assert!(crate::slurm::valid_job_id(job));
     let dir = if safe_path(dir) { sq(dir) } else { "''".into() };
+    let known = sq(&known.map(Where::found_lines).unwrap_or_default());
     let scontrol = sq(&format!("{AWK_NAMES}\n{AWK_SCONTROL}"));
     let sacct = sq(&format!("{AWK_NAMES}\n{AWK_SACCT}"));
     format!(
         "{PATH_PRELUDE} M=\"{marker}\"; J=\"{job}\"; D={dir}; A=\"{a}\"; {t}\
-         echo \"$M begin\"; U=\"${{USER:-$(id -un)}}\"; \
+         K={known}; echo \"$M begin\"; U=\"${{USER:-$(id -un)}}\"; \
          F=$(scontrol show job \"$J\" </dev/null 2>/dev/null | head -n 4000 | awk -v RS= -F '\\n' -v U=\"$U\" {scontrol}); \
+         [ -n \"$F\" ] || F=$K; \
          [ -n \"$F\" ] || F=$(sacct -n -P -X -j \"$J\" -o JobID,JobIDRaw,State,JobName,WorkDir,NodeList,StdOut,StdErr </dev/null 2>/dev/null | tail -n 2000 | awk -F '|' -v U=\"$U\" {sacct}); \
          [ -n \"$F\" ] || F=$(sacct -n -P -X -j \"$J\" -o JobID,JobIDRaw,State,JobName,WorkDir,NodeList </dev/null 2>/dev/null | tail -n 2000 | awk -F '|' -v U=\"$U\" {sacct}); \
          if [ -z \"$F\" ] && [ -n \"$D\" ]; then \
@@ -203,6 +211,197 @@ pub fn tail_script(marker: &str, files: &[&str]) -> Result<String, String> {
     }
     s.push_str("echo \"$M end\"\n");
     Ok(s)
+}
+
+// ------------------------------------------------ remembered from squeue
+
+/// What the batched read asks squeue for, beside the queue: where each job
+/// logs, while Slurm still knows it (a job with its own `--output` can't
+/// be found once `scontrol` forgets it where `sacct` has no `StdOut`).
+/// Each field ends in `|`; the name, last, may hold one. A squeue without
+/// these fields answers an error, and nothing is remembered.
+pub const SQUEUE_LOGS: &str = "JobArrayID:|,ArrayJobID:|,ArrayTaskID:|,JobID:|,UserName:|,BatchHost:|,WorkDir:|,StdOut:|,StdErr:|,Name:|";
+/// Jobs whose log place is kept per HPC.
+pub const WHERE_MAX: usize = 2000;
+
+/// Where a job logs, as squeue said while it was queued or ran.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Where {
+    pub out: String,
+    #[serde(default)]
+    pub err: String,
+    /// For an array's task, `4800_2`.
+    #[serde(default)]
+    pub task: String,
+    /// When squeue last said so.
+    #[serde(default)]
+    pub at: u64,
+}
+
+impl Where {
+    /// As the log script's `found` part.
+    fn found_lines(&self) -> String {
+        let mut s = format!("out={}", self.out);
+        if !self.err.is_empty() {
+            s.push_str(&format!("\nerr={}", self.err));
+        }
+        if !self.task.is_empty() {
+            s.push_str(&format!("\ntask={}", self.task));
+        }
+        s
+    }
+}
+
+/// What fills a job's `%` patterns.
+#[derive(Default, Debug)]
+struct Names<'a> {
+    job: &'a str,
+    array: &'a str,
+    task: &'a str,
+    name: &'a str,
+    user: &'a str,
+    node: &'a str,
+}
+
+/// A Slurm filename pattern filled in as the awk in [`AWK_NAMES`] does.
+fn expand(pattern: &str, n: &Names, dir: &str) -> String {
+    let mut out = String::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let mut width = String::new();
+        while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
+            width.push(d);
+            chars.next();
+        }
+        let pad = |v: &str| {
+            let w: usize = width.parse().unwrap_or(0).min(10);
+            format!("{v:0>w$}")
+        };
+        match chars.next() {
+            Some('j') | Some('J') => out.push_str(&pad(n.job)),
+            Some('A') => out.push_str(&pad(if n.array.is_empty() { n.job } else { n.array })),
+            Some('a') => out.push_str(&pad(if n.task.is_empty() {
+                "4294967294"
+            } else {
+                n.task
+            })),
+            Some('x') => out.push_str(n.name),
+            Some('u') => out.push_str(n.user),
+            Some('N') => out.push_str(n.node),
+            Some('n') | Some('t') => out.push_str(&pad("0")),
+            Some('s') => out.push_str("batch"),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push_str(&width);
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    if !out.starts_with('/') && dir.starts_with('/') {
+        out = format!("{}/{out}", dir.trim_end_matches('/'));
+    }
+    out
+}
+
+/// A file Slurm reported: blank, `(null)`, `/dev/null` and `N/A` are none.
+fn reported(v: &str) -> Option<&str> {
+    let v = v.trim();
+    (!v.is_empty() && v != "(null)" && v != "/dev/null" && v != "N/A").then_some(v)
+}
+
+/// squeue's [`SQUEUE_LOGS`] answer: each job's log places, filled in. A
+/// line that does not parse, a waiting array range and a path that is not
+/// safe to read are left out.
+pub fn parse_squeue_logs(text: &str, now: u64) -> Vec<(String, Where)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.strip_suffix('|').unwrap_or(line);
+        let f: Vec<&str> = line.splitn(10, '|').collect();
+        if f.len() != 10 || !crate::slurm::valid_job_id(f[0].trim()) {
+            continue;
+        }
+        let task = f[2].trim();
+        let task = if !task.is_empty() && task.bytes().all(|b| b.is_ascii_digit()) {
+            task
+        } else {
+            ""
+        };
+        let node = f[5].trim();
+        let n = Names {
+            job: f[3].trim(),
+            array: if task.is_empty() { "" } else { f[1].trim() },
+            task,
+            name: f[9],
+            user: f[4].trim(),
+            node: if node.eq_ignore_ascii_case("n/a") {
+                ""
+            } else {
+                node
+            },
+        };
+        let dir = f[6].trim();
+        let Some(o) = reported(f[7]) else { continue };
+        let out_path = expand(o, &n, dir);
+        if !safe_path(&out_path) {
+            continue;
+        }
+        let err = reported(f[8])
+            .map(|e| expand(e, &n, dir))
+            .filter(|e| e != &out_path && safe_path(e))
+            .unwrap_or_default();
+        out.push((
+            f[0].trim().to_string(),
+            Where {
+                out: out_path,
+                err,
+                task: if task.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}_{task}", n.array)
+                },
+                at: now,
+            },
+        ));
+    }
+    out
+}
+
+/// The remembered place of `job`'s log: its own, else (a whole array) the
+/// task squeue said last.
+pub fn remembered<'a>(wheres: &'a BTreeMap<String, Where>, job: &str) -> Option<&'a Where> {
+    wheres.get(job).or_else(|| {
+        let prefix = format!("{job}_");
+        wheres
+            .iter()
+            .filter(|(k, _)| !job.contains('_') && k.starts_with(&prefix))
+            .max_by_key(|(k, w)| (w.at, k[prefix.len()..].parse::<u64>().unwrap_or(0)))
+            .map(|(_, w)| w)
+    })
+}
+
+/// Keep the places of jobs still listed (`listed`: the queue's and the
+/// finished window's ids; an array's tasks go by its id), the newest
+/// [`WHERE_MAX`].
+pub fn bound_wheres(wheres: &mut BTreeMap<String, Where>, listed: &[&str]) {
+    let base = |id: &str| id.split('_').next().unwrap_or("").to_string();
+    let keep: std::collections::BTreeSet<String> = listed.iter().map(|i| base(i)).collect();
+    wheres.retain(|k, _| keep.contains(&base(k)));
+    while wheres.len() > WHERE_MAX {
+        let oldest = wheres
+            .iter()
+            .min_by_key(|(_, w)| w.at)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => wheres.remove(&k),
+            None => break,
+        };
+    }
 }
 
 /// The task an array's newest log belongs to, from its default name
@@ -465,7 +664,7 @@ mod tests {
             &format!("{dir}/%x-%A_%a.out"),
             "",
         );
-        let out = run(&log_script(M, "4800", "", true), &text, "");
+        let out = run(&log_script(M, "4800", "", true, None), &text, "");
         let f = parse_found(&out, M).unwrap();
         assert_eq!(f.path, format!("{dir}/align-4800_2.out"));
         assert_eq!(
@@ -487,7 +686,7 @@ mod tests {
             &format!("{dir}/%x-%A_%a.out"),
             &format!("{dir}/%x-%4a.err"),
         );
-        let out = run(&log_script(M, "4801", "", false), &first, "");
+        let out = run(&log_script(M, "4801", "", false, None), &first, "");
         let f = parse_found(&out, M).unwrap();
         assert_eq!(f.err, format!("{dir}/align-0001.err"));
         let t = parse_tail(&out, M).unwrap();
@@ -499,9 +698,79 @@ mod tests {
     }
 
     #[test]
+    fn squeue_remembers_where_jobs_log_and_stays_bounded() {
+        let text = "77|N/A|N/A|77|u|node-3|/w/p|/w/p/out/%u/%x-%j.out|/w/p/out/%u/%x-%j.err|fit|\n\
+                    4800_2|4800|2|4802|u|node-4|/w/a|logs/%x-%A_%4a.out|logs/%x-%A_%4a.out|al|ign|\n\
+                    4800_[3-9]|4800|3-9|4800|u|n/a|/w/a|logs/%x.out|(null)|align|\n\
+                    78|N/A|N/A|78|u|node-1|/w/p|/w/p/slurm-%j.out|/w/p/slurm-%j.out|plain|\n\
+                    79|N/A|N/A|79|u|node-1|/w/p|rel\x00bad|(null)|x|\n\
+                    squeue: error: Invalid job format specification: StdOut\n";
+        let w = parse_squeue_logs(text, 5);
+        let ids: Vec<&str> = w.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(ids, ["77", "4800_2", "78"]);
+        assert_eq!(w[0].1.out, "/w/p/out/u/fit-77.out");
+        assert_eq!(w[0].1.err, "/w/p/out/u/fit-77.err");
+        assert_eq!(
+            w[1].1.out, "/w/a/logs/al|ign-4800_0002.out",
+            "a name may hold the bar"
+        );
+        assert_eq!((w[1].1.err.as_str(), w[1].1.task.as_str()), ("", "4800_2"));
+        let mut wheres: BTreeMap<String, Where> = w.into_iter().collect();
+        assert_eq!(remembered(&wheres, "4800").unwrap().task, "4800_2");
+        assert_eq!(
+            remembered(&wheres, "77").unwrap().out,
+            "/w/p/out/u/fit-77.out"
+        );
+        assert!(remembered(&wheres, "7").is_none());
+        bound_wheres(&mut wheres, &["4800", "78"]);
+        assert_eq!(wheres.keys().cloned().collect::<Vec<_>>(), ["4800_2", "78"]);
+        for i in 0..(WHERE_MAX as u64 + 5) {
+            wheres.insert(
+                i.to_string(),
+                Where {
+                    at: i,
+                    ..Where::default()
+                },
+            );
+        }
+        let ids: Vec<String> = wheres.keys().cloned().collect();
+        let listed: Vec<&str> = ids.iter().map(String::as_str).collect();
+        bound_wheres(&mut wheres, &listed);
+        assert_eq!(wheres.len(), WHERE_MAX);
+        assert!(!wheres.contains_key("0"), "the oldest went first");
+    }
+
+    #[test]
+    fn a_remembered_place_comes_before_accounting() {
+        let d = Scratch::new("known");
+        let log = d.path("own name.out");
+        std::fs::write(&log, "done\n").unwrap();
+        let w = Where {
+            out: log.clone(),
+            ..Where::default()
+        };
+        let gone = "slurm_load_jobs error: Invalid job id specified\n";
+        let rows = "77|77|COMPLETED|fit|/w/p|n1\n";
+        let out = run(&log_script(M, "77", "/w/p", false, Some(&w)), gone, rows);
+        let f = parse_found(&out, M).unwrap();
+        assert_eq!((f.path.as_str(), f.guess), (log.as_str(), false));
+        assert_eq!(parse_tail(&out, M).unwrap()[0].text, "done");
+        // A place that reads as a command stays a word.
+        let evil = Where {
+            out: format!("{}/$(touch $PWNED)'x'.out", d.0.display()),
+            ..Where::default()
+        };
+        let canary = d.path("pwned");
+        PWNED.with(|p| *p.borrow_mut() = canary.clone());
+        let out = run(&log_script(M, "77", "", false, Some(&evil)), gone, "");
+        assert!(!std::path::Path::new(&canary).exists());
+        assert_eq!(parse_found(&out, M).unwrap().path, evil.out);
+    }
+
+    #[test]
     fn patterns_fill_in_as_sbatch_documents() {
         let text = "JobId=77 JobName=fit\n   UserId=u(1) JobState=COMPLETED\n   NodeList=gpu-[07-08],cpu-1\n   WorkDir=/w/p\n   StdOut=logs/%x.%j.%J.%u.%N.%n.%s.%%.%q.%5j\n   StdErr=(null)\n\n";
-        let f = parse_found(&run(&log_script(M, "77", "", false), text, ""), M).unwrap();
+        let f = parse_found(&run(&log_script(M, "77", "", false, None), text, ""), M).unwrap();
         assert_eq!(f.path, "/w/p/logs/fit.77.77.u.gpu-07.0.batch.%.%q.00077");
         assert_eq!(f.err, "");
         assert_eq!(f.task, "");
@@ -512,7 +781,7 @@ mod tests {
         let gone = "slurm_load_jobs error: Invalid job id specified\n";
         // A Slurm whose sacct has no StdOut: its default name, a guess.
         let rows = "90_1|91|COMPLETED|s|/w/p|n1\n90_2|92|FAILED|s|/w/p|n2\n90_[3-9]|90|PENDING|s|/w/p|None assigned\n";
-        let f = parse_found(&run(&log_script(M, "90", "", true), gone, rows), M).unwrap();
+        let f = parse_found(&run(&log_script(M, "90", "", true, None), gone, rows), M).unwrap();
         assert_eq!(
             (f.path.as_str(), f.task.as_str(), f.guess),
             ("/w/p/slurm-90_2.out", "90_2", true)
@@ -523,20 +792,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(format!("{dir}/slurm-55_1.out"), "a\n").unwrap();
         std::fs::write(format!("{dir}/slurm-55_2.out"), "b\n").unwrap();
-        let out = run(&log_script(M, "55", &dir, true), gone, "");
+        let out = run(&log_script(M, "55", &dir, true, None), gone, "");
         let f = parse_found(&out, M).unwrap();
         assert!(
             f.path.starts_with(&format!("{dir}/slurm-55_")) && f.guess,
             "{f:?}"
         );
-        let out = run(&log_script(M, "56", &dir, false), gone, "");
+        let out = run(&log_script(M, "56", &dir, false, None), gone, "");
         assert_eq!(
             parse_found(&out, M).unwrap().path,
             format!("{dir}/slurm-56.out")
         );
         assert_eq!(parse_tail(&out, M).unwrap()[0].what, What::Missing);
         // Nothing known at all: no path.
-        assert!(parse_found(&run(&log_script(M, "57", "", false), gone, ""), M).is_none());
+        assert!(parse_found(&run(&log_script(M, "57", "", false, None), gone, ""), M).is_none());
     }
 
     #[test]
@@ -549,7 +818,7 @@ mod tests {
         let evil = format!("{evil_dir}/$(touch $PWNED)`touch $PWNED`'; touch $PWNED; '.out");
         std::fs::write(&evil, "safe\n").unwrap();
         let text = format!("JobId=9 JobName=$(touch $PWNED)\n   JobState=RUNNING\n   WorkDir={evil_dir}\n   StdOut={evil}\n   StdErr={evil_dir}/%x.err\n\n");
-        let out = run(&log_script(M, "9", "", false), &text, "");
+        let out = run(&log_script(M, "9", "", false, None), &text, "");
         assert!(
             !std::path::Path::new(&canary).exists(),
             "a name ran as a command"
@@ -564,9 +833,9 @@ mod tests {
         for bad in ["relative/x.out", "/w/a\nrm -rf ~", "/w/nul\0x", ""] {
             assert!(tail_script(M, &[bad]).is_err(), "{bad:?}");
         }
-        assert!(log_script(M, "9_2", "/w/$(id)", false).contains(r"D='/w/$(id)'"));
-        assert!(log_script(M, "9", "relative", false).contains("D='';"));
-        assert!(!log_script(M, "9", "", false).contains(". /etc/profile;"));
+        assert!(log_script(M, "9_2", "/w/$(id)", false, None).contains(r"D='/w/$(id)'"));
+        assert!(log_script(M, "9", "relative", false, None).contains("D='';"));
+        assert!(!log_script(M, "9", "", false, None).contains(". /etc/profile;"));
     }
 
     #[test]
