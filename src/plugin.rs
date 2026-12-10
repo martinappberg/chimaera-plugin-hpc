@@ -612,8 +612,8 @@ fn digest(c: &mut Ctx, rt: &mut Runtime, f: &Flight, o: Outcome) {
         Step::Disconnect { .. } => {
             if ok || ssh::classify_check(o.exit, &o.stderr) == Check::Gone {
                 rt.live(&hpc).saw(Master::Own, false, now);
+                // Its ring says so: no message to dismiss.
                 clear_problem(rt, &hpc);
-                rt.ui.message = Some("Disconnected.".into());
             } else {
                 set_problem(rt, &hpc, &o.stderr);
             }

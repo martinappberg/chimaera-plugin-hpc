@@ -246,13 +246,50 @@ pub fn reason_text(reason: &str) -> String {
     if r.starts_with("ReqNodeNotAvail") {
         return "Waiting: the nodes it asks for are not available".into();
     }
-    if ["QOS", "Assoc", "MaxCpu", "MaxNode", "MaxJob"]
-        .iter()
-        .any(|p| r.starts_with(p))
+    if [
+        "QOS", "Assoc", "MaxCpu", "MaxNode", "MaxJob", "MaxMem", "MaxGRES",
+    ]
+    .iter()
+    .any(|p| r.starts_with(p))
     {
-        return format!("Waiting: at a limit of your account ({r})");
+        return format!("Waiting: at {}", limit_words(r));
     }
-    format!("Waiting ({r})")
+    // A reason this does not know: a short word of it, never a long token.
+    format!("Waiting ({})", short_reason(r))
+}
+
+/// Which limit of the account a QOS or association reason names.
+fn limit_words(reason: &str) -> &'static str {
+    let r = reason.to_ascii_lowercase();
+    let has = |w: &str| r.contains(w);
+    if has("minutes") || has("runmins") || has("billing") {
+        "your account's compute-time allowance"
+    } else if has("job") || has("submit") {
+        "the most jobs your account may run at once"
+    } else if has("gres") || has("gpu") {
+        "your account's GPU limit"
+    } else if has("cpu") {
+        "your account's CPU limit"
+    } else if has("mem") {
+        "your account's memory limit"
+    } else if has("node") {
+        "your account's node limit"
+    } else if has("wall") || has("time") {
+        "your account's time limit"
+    } else {
+        "a limit of your account"
+    }
+}
+
+/// An unknown reason cut to its first word or 24 characters.
+fn short_reason(reason: &str) -> String {
+    let first = reason.split([',', ' ', '(']).next().unwrap_or(reason);
+    let cut: String = first.chars().take(24).collect();
+    if cut.len() < reason.len() {
+        format!("{cut}…")
+    } else {
+        cut
+    }
 }
 
 /// The one status line of a running or waiting job, as the view and the
@@ -772,9 +809,25 @@ mod tests {
         );
         assert_eq!(
             reason_text("QOSMaxCpuPerUserLimit"),
-            "Waiting: at a limit of your account (QOSMaxCpuPerUserLimit)"
+            "Waiting: at your account's CPU limit"
+        );
+        assert_eq!(
+            reason_text("QOSMaxJobsPerUserLimit"),
+            "Waiting: at the most jobs your account may run at once"
+        );
+        assert_eq!(
+            reason_text("AssocGrpCPUMinutesLimit"),
+            "Waiting: at your account's compute-time allowance"
+        );
+        assert_eq!(
+            reason_text("QOSGrpCpuMinutesLimit_waiting_for_the_storage_quota_review"),
+            "Waiting: at your account's compute-time allowance"
         );
         assert_eq!(reason_text("Something"), "Waiting (Something)");
+        assert_eq!(
+            reason_text("WaitingForTheStorageQuotaReviewOfTheProjectAllocation"),
+            "Waiting (WaitingForTheStorageQuot…)"
+        );
     }
 
     #[test]

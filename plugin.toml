@@ -26,7 +26,7 @@ agents = ["hpc_list gives the project's HPCs, their notes and the ssh command fo
 id = "hpc"
 title = "HPC"
 slot = "tab"
-icon = "grid"
+icon = "server"
 rail = true
 
 [[programs]]

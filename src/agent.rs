@@ -327,6 +327,13 @@ pub fn job_text(row: &Row, id: &str, now: u64, today: &str) -> String {
             status_line(q, today)
         );
         out.push_str(&format!("State: {}\n", q.state));
+        // Slurm's own reason word, which the status line puts plainly.
+        if !q.reason.is_empty() && q.reason != "None" {
+            out.push_str(&format!(
+                "Slurm's reason: {}\n",
+                crate::util::clip(&q.reason, 300)
+            ));
+        }
         if !q.cpus.is_empty() {
             out.push_str(&format!(
                 "Asked for: {} CPUs · {} memory (Slurm's minimum: per node, or per CPU when the job asked per CPU)\n",

@@ -163,10 +163,29 @@ pub fn state_words(row: &Row) -> &'static str {
 
 /// The project's jobs (its folder, on the HPC it runs on) and the user's
 /// others there. Elsewhere every job is the project's: nothing tells.
+/// In the order they show: running, then waiting, then the rest; finished
+/// jobs newest first.
 fn split<'a>(row: &'a Row, workspace: &str) -> [(Vec<&'a QueueJob>, Vec<&'a FinishedJob>); 2] {
     let mine = |dir: &str| !row.own() || inside(dir, workspace);
-    let (q_here, q_other) = row.jobs.queue.iter().partition(|q| mine(&q.workdir));
-    let (f_here, f_other) = row.jobs.finished.iter().partition(|f| mine(&f.workdir));
+    let rank = |j: &QueueJob| {
+        if running(j) {
+            0
+        } else if waiting(j) {
+            1
+        } else {
+            2
+        }
+    };
+    let (mut q_here, mut q_other): (Vec<&QueueJob>, Vec<&QueueJob>) =
+        row.jobs.queue.iter().partition(|q| mine(&q.workdir));
+    let (mut f_here, mut f_other): (Vec<&FinishedJob>, Vec<&FinishedJob>) =
+        row.jobs.finished.iter().partition(|f| mine(&f.workdir));
+    for q in [&mut q_here, &mut q_other] {
+        q.sort_by_key(|j| rank(j));
+    }
+    for f in [&mut f_here, &mut f_other] {
+        f.sort_by(|a, b| b.end.cmp(&a.end));
+    }
     [(q_here, f_here), (q_other, f_other)]
 }
 
@@ -258,9 +277,12 @@ fn head(row: &Row, s: &Screen, card: &mut serde_json::Map<String, Value>) {
         }
         card.insert("status".into(), status);
         match (&row.connecting, row.master) {
-            (Some(Connecting::Running), _) => {
+            // Once its job runs, the sign-in node has the one Cancel (and
+            // the menu a way to stop before ssh asks anything).
+            (Some(Connecting::Running), _) if row.connect_job.is_none() => {
                 actions.push(small("Cancel", "connect-stop", p.clone()))
             }
+            (Some(Connecting::Running), _) => {}
             (_, None) => actions.push(small("Connect", "connect", p.clone())),
             _ => {}
         }
@@ -274,6 +296,9 @@ fn head(row: &Row, s: &Screen, card: &mut serde_json::Map<String, Value>) {
         json!({"label": "Edit project note", "action": "edit", "payload": edit("project")}),
         json!({"label": "Refresh", "action": "refresh", "payload": {}}),
     ];
+    if matches!(row.connecting, Some(Connecting::Running)) && row.connect_job.is_some() {
+        menu.push(json!({"label": "Stop signing in", "action": "connect-stop", "payload": p}));
+    }
     if row.master == Some(Master::Own) {
         menu.push(json!({"label": "Disconnect", "action": "disconnect", "payload": p}));
     }
@@ -445,60 +470,73 @@ pub fn note_parts(
     (head, Some((rest, more)))
 }
 
-/// One note: a label over the text in a tinted block, its rest behind a
-/// quiet "N more lines", or while it is edited, a field in its place with
-/// the whole note (the host keeps typed text across redraws).
+/// What a closed note's line says of it: `14 lines`, `nothing yet`.
+fn note_hint(row: &Row, which: &str, value: &str) -> String {
+    let lines = value.lines().filter(|l| !l.trim().is_empty()).count();
+    match lines {
+        0 if which == "about" && row.about.read_ms.is_none() && !row.readable() => {
+            "not read yet".to_string()
+        }
+        0 => "nothing yet".to_string(),
+        1 => "1 line".to_string(),
+        n => format!("{n} lines"),
+    }
+}
+
+/// One note: a quiet line that opens to the note in a tinted block (its
+/// first lines, the rest behind "N more lines"); while it is edited, a
+/// field with the whole note in its place (the host keeps typed text across
+/// redraws). The line always says `collapsed`, so the user's toggle holds.
 fn note(row: &Row, s: &Screen, which: &str, label: &str, value: &str, max: usize) -> Vec<Value> {
     let editing =
         s.ui.editing
             .as_ref()
             .is_some_and(|(h, n, _)| h == &row.id && n == which);
+    let edit = json!({"hpc": row.id, "note": which});
     if editing {
         let action = if which == "about" {
             "save-about"
         } else {
             "save-project"
         };
-        return vec![json!({"type": "stack", "gap": "small", "children": [
-            {"type": "form", "action": action, "payload": {"hpc": row.id}, "submit": "Save", "children": [
+        return vec![
+            json!({"type": "form", "action": action, "payload": {"hpc": row.id},
+            "submit": "Save", "cancel": {"label": "Cancel", "action": "edit-cancel", "payload": {}},
+            "children": [
                 {"type": "textfield", "label": label, "name": "text", "multiline": true, "value": value},
-            ]},
-            {"type": "row", "children": [small("Cancel", "edit-cancel", json!({}))]},
-        ]})];
+            ]}),
+        ];
     }
+    let title = format!("{label} · {}", note_hint(row, which, value));
+    let mut inside = Vec::new();
     if value.trim().is_empty() {
-        let empty = if which == "about" && row.about.read_ms.is_none() && !row.readable() {
-            "*Not read yet*"
-        } else {
-            "*Nothing yet*"
-        };
-        return vec![json!({"type": "markdown", "label": label, "text": empty})];
-    }
-    let (head, rest) = note_parts(value, NOTE_LINES, NOTE_HEAD.min(max));
-    let mut out = vec![
-        json!({"type": "markdown", "label": label, "text": shown_markdown(&head, &row.today(s.now)[..4])}),
-    ];
-    if let Some((rest, lines)) = rest {
-        // What the view carries of the rest is bounded too; Edit has it all.
-        let room = max.saturating_sub(head.len());
-        let (mut shown, cut) = note_parts(&rest, usize::MAX, room.max(NOTE_LEAST / 2));
-        if cut.is_some() {
-            shown.push_str("\n\n*The rest is in Edit.*");
+        inside.push(json!({"type": "row", "children": [small("Write it", "edit", edit)]}));
+    } else {
+        let year = &row.today(s.now)[..4];
+        let (head, rest) = note_parts(value, NOTE_LINES, NOTE_HEAD.min(max));
+        // A blank label: the note's tinted block without a second label.
+        inside.push(json!({"type": "markdown", "label": " ", "text": shown_markdown(&head, year)}));
+        if let Some((rest, lines)) = rest {
+            // What the view carries of the rest is bounded too; Edit has it all.
+            let room = max.saturating_sub(head.len());
+            let (mut shown, cut) = note_parts(&rest, usize::MAX, room.max(NOTE_LEAST / 2));
+            if cut.is_some() {
+                shown.push_str("\n\n*The rest is in Edit.*");
+            }
+            let more = if head.ends_with('…') && lines == 1 {
+                "The rest of this line".to_string()
+            } else if lines == 1 {
+                "1 more line".to_string()
+            } else {
+                format!("{lines} more lines")
+            };
+            inside.push(json!({"type": "section", "title": more, "level": 2, "collapsed": true,
+                "children": [{"type": "markdown", "label": " ", "text": shown_markdown(&shown, year)}]}));
         }
-        let title = if head.ends_with('…') && lines == 1 {
-            "The rest of this line".to_string()
-        } else if lines == 1 {
-            "1 more line".to_string()
-        } else {
-            format!("{lines} more lines")
-        };
-        out.push(
-            json!({"type": "section", "title": title, "level": 2, "collapsed": true,
-            // A blank label: the rest in the note's own tinted block.
-            "children": [{"type": "markdown", "label": " ", "text": shown_markdown(&shown, &row.today(s.now)[..4])}]}),
-        );
     }
-    out
+    vec![
+        json!({"type": "section", "title": title, "level": 2, "collapsed": true, "children": inside}),
+    ]
 }
 
 fn notes(row: &Row, s: &Screen, max: usize) -> Vec<Value> {
@@ -789,7 +827,8 @@ fn card(row: &Row, s: &Screen, first: Firsts, note_max: usize) -> Value {
     if let Some(d) = &row.detail {
         children.push(quiet(d));
     }
-    children.extend(notes(row, s, note_max));
+    // The two note lines sit close together, as one block.
+    children.push(json!({"type": "stack", "gap": "small", "children": notes(row, s, note_max)}));
     if row.slurm() {
         children.extend(jobs(row, s, first));
     }
@@ -1097,7 +1136,9 @@ mod tests {
             .to_string()
             .contains("-fN gpu-cluster"));
         assert_eq!(c["status"], json!({"text": "signing in", "state": "busy"}));
-        assert_eq!(c["actions"][0]["action"], "connect-stop");
+        // One Cancel: the sign-in node's; the menu can stop it before ssh asks.
+        assert!(c["actions"].is_null());
+        assert!(c["menu"].to_string().contains("connect-stop"));
         check(&t);
     }
 
@@ -1119,19 +1160,26 @@ mod tests {
     }
 
     #[test]
-    fn notes_are_labelled_blocks_until_edit() {
+    fn notes_are_closed_lines_until_opened_or_edited() {
         let row = Row {
             id: "here".into(),
             name: "alpha".into(),
             kind: Kind::Slurm,
-            project: "Account: lab-a".into(),
+            project: "Account: lab-a\n\nScratch: /scratch/lab-a".into(),
             ..Row::default()
         };
         let t = screen(&screen_with(vec![row.clone()], Ui::default()));
         let c = &cards(&t)[0];
-        assert_eq!(c["children"][0]["label"], "About this HPC · shared");
-        assert_eq!(c["children"][0]["text"], "*Nothing yet*");
-        assert_eq!(c["children"][1]["label"], "In this project");
+        let notes = &c["children"][0]["children"];
+        let about = &notes[0];
+        assert_eq!(about["type"], "section");
+        assert_eq!(about["level"], 2);
+        assert_eq!(about["collapsed"], true);
+        assert_eq!(about["title"], "About this HPC · shared · nothing yet");
+        assert_eq!(about["children"][0]["children"][0]["action"], "edit");
+        let project = &notes[1];
+        assert_eq!(project["title"], "In this project · 2 lines");
+        assert_eq!(project["children"][0]["type"], "markdown");
         assert!(!t.to_string().contains("textfield"));
         assert!(c["menu"].to_string().contains("\"note\":\"project\""));
         let ui = Ui {
@@ -1140,10 +1188,10 @@ mod tests {
         };
         let t = screen(&screen_with(vec![row], ui));
         let c = &cards(&t)[0];
-        assert_eq!(c["children"][1]["children"][0]["type"], "form");
-        let s = t.to_string();
-        assert_eq!(s.matches("textfield").count(), 1);
-        assert!(s.contains("save-project") && s.contains("edit-cancel"));
+        let form = &c["children"][0]["children"][1];
+        assert_eq!(form["type"], "form");
+        assert_eq!(form["cancel"]["action"], "edit-cancel");
+        assert_eq!(t.to_string().matches("textfield").count(), 1);
     }
 
     #[test]
@@ -1219,6 +1267,50 @@ mod tests {
                 ("ok".to_string(), json!("ok")),
                 ("oom".to_string(), json!("bad")),
             ]
+        );
+    }
+
+    #[test]
+    fn running_then_waiting_then_newest_finished() {
+        let (queue, _) = parse_squeue(
+            "1|1|N/A|PENDING|Priority|||N/A|0:00|4|8G|/home/u/proj|w1\n\
+             2|2|N/A|RUNNING|None|node-1|1:00:00|N/A|0:10|4|8G|/home/u/proj|r1\n\
+             3|3|N/A|PENDING|QOSGrpCpuMinutesLimit_waiting_for_the_storage_quota_review_of_the_project|||N/A|0:00|4|8G|/home/u/proj|w2\n\
+             4|4|N/A|RUNNING|None|node-2|1:00:00|N/A|0:10|4|8G|/home/u/proj|r2\n",
+        );
+        let finished = parse_sacct(
+            "5|COMPLETED|0:0|00:10:00|00:10:00|1|1G||1|2026-12-08T10:00:00|/home/u/proj|1|old\n\
+             6|FAILED|1:0|00:10:00|00:10:00|1|1G||1|2026-12-09T10:00:00|/home/u/proj|1|new\n",
+        )
+        .jobs;
+        let row = Row {
+            id: "here".into(),
+            name: "alpha".into(),
+            kind: Kind::Slurm,
+            jobs: Jobs {
+                queue_ms: Some(1),
+                queue,
+                finished_ms: Some(1),
+                finished,
+                ..Jobs::default()
+            },
+            ..Row::default()
+        };
+        let t = screen(&screen_with(vec![row], Ui::default()));
+        let mut order = Vec::new();
+        let mut lines = Vec::new();
+        walk(&t, &mut |v| {
+            if v["type"] == "list" {
+                for i in v["items"].as_array().unwrap() {
+                    order.push(i["title"].as_str().unwrap().to_string());
+                    lines.push(i["subtitle"].as_str().unwrap().to_string());
+                }
+            }
+        });
+        assert_eq!(order, ["r1", "r2", "w1", "w2", "new", "old"]);
+        assert_eq!(
+            lines[3],
+            "Waiting: at your account's compute-time allowance"
         );
     }
 
@@ -1311,6 +1403,17 @@ mod tests {
             }
             if let Some(st) = v.get("status") {
                 assert!(st["text"].is_string(), "{at}: status");
+            }
+        }
+        if kind == "form" {
+            if let Some(c) = v.get("cancel") {
+                assert!(
+                    c["label"].as_str().is_some_and(|l| !l.is_empty()),
+                    "{at}: cancel"
+                );
+                if !c["action"].as_str().is_some_and(name_ok) {
+                    problems.push(format!("{at}.cancel: action"));
+                }
             }
         }
         if kind == "signin" {
