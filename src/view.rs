@@ -320,7 +320,7 @@ fn connect_help(row: &Row) -> Vec<Value> {
             .connect_job
             .as_ref()
             .map(|job| {
-                json!({"type": "signin", "job": job,
+                json!({"type": "signin", "id": "signin", "job": job,
                 "label": format!("Sign in to {}", row.name),
                 "fallback": terminal_way(row)})
             })
@@ -328,7 +328,7 @@ fn connect_help(row: &Row) -> Vec<Value> {
             .collect(),
         Some(Connecting::SignIn(why)) => vec![
             trouble(why),
-            json!({"type": "section", "title": "Sign in from a terminal", "level": 2,
+            json!({"type": "section", "id": "signin-terminal", "title": "Sign in from a terminal", "level": 2,
                 "collapsed": true, "children": [terminal_way(row)]}),
         ],
         Some(Connecting::Failed(why)) => vec![trouble(why)],
@@ -500,7 +500,7 @@ fn note(row: &Row, s: &Screen, which: &str, label: &str, value: &str, max: usize
             "save-project"
         };
         return vec![
-            json!({"type": "form", "action": action, "payload": {"hpc": row.id},
+            json!({"type": "form", "id": format!("{which}-edit"), "action": action, "payload": {"hpc": row.id},
             "submit": "Save", "cancel": {"label": "Cancel", "action": "edit-cancel", "payload": {}},
             "children": [
                 {"type": "textfield", "label": label, "name": "text", "multiline": true, "value": value},
@@ -530,12 +530,12 @@ fn note(row: &Row, s: &Screen, which: &str, label: &str, value: &str, max: usize
             } else {
                 format!("{lines} more lines")
             };
-            inside.push(json!({"type": "section", "title": more, "level": 2, "collapsed": true,
+            inside.push(json!({"type": "section", "id": "more", "title": more, "level": 2, "collapsed": true,
                 "children": [{"type": "markdown", "label": " ", "text": shown_markdown(&shown, year)}]}));
         }
     }
     vec![
-        json!({"type": "section", "title": title, "level": 2, "collapsed": true, "children": inside}),
+        json!({"type": "section", "id": which, "title": title, "level": 2, "collapsed": true, "children": inside}),
     ]
 }
 
@@ -706,7 +706,7 @@ fn items(row: &Row, s: &Screen, part: Part, from: usize, count: usize) -> (Vec<V
 /// the `jobs` query.
 fn job_list(row: &Row, s: &Screen, part: Part, label: Option<String>, first: usize) -> Value {
     let (shown, total) = items(row, s, part, 0, first);
-    let mut list = json!({"type": "list", "items": shown});
+    let mut list = json!({"type": "list", "id": format!("jobs-{}", part.word()), "items": shown});
     if let Some(l) = label {
         list["label"] = json!(l);
     }
@@ -782,9 +782,11 @@ fn jobs(row: &Row, s: &Screen, first: Firsts) -> Vec<Value> {
         out.push(quiet("This cluster keeps no record of finished jobs."));
     }
     if !qo.is_empty() || !fo.is_empty() {
-        out.push(json!({"type": "section", "level": 2, "collapsed": true,
+        out.push(
+            json!({"type": "section", "id": "other-jobs", "level": 2, "collapsed": true,
             "title": format!("Your other jobs here: {}", counts(&qo, fo.len())),
-            "children": [job_list(row, s, Part::Other, None, first.2)]}));
+            "children": [job_list(row, s, Part::Other, None, first.2)]}),
+        );
     }
     out
 }
@@ -828,12 +830,14 @@ fn card(row: &Row, s: &Screen, first: Firsts, note_max: usize) -> Value {
         children.push(quiet(d));
     }
     // The two note lines sit close together, as one block.
-    children.push(json!({"type": "stack", "gap": "small", "children": notes(row, s, note_max)}));
+    children.push(json!({"type": "stack", "id": "notes", "gap": "small", "children": notes(row, s, note_max)}));
     if row.slurm() {
         children.extend(jobs(row, s, first));
     }
     let mut c = serde_json::Map::new();
     c.insert("type".into(), json!("card"));
+    // What the card holds on screen (open, typed text) follows the HPC, not its place.
+    c.insert("id".into(), json!(format!("hpc-{}", row.id)));
     c.insert("title".into(), json!(short(&row.name, NAME_MAX)));
     c.insert("collapsible".into(), json!(true));
     c.insert("collapsed".into(), json!(starts_closed(row, s)));
@@ -878,7 +882,7 @@ fn request_callout(r: &Request, rows: &[Row]) -> Value {
 
 fn add_form(ui: &Ui) -> Value {
     let mut children = vec![
-        json!({"type": "form", "action": "add", "submit": "Add", "children": [
+        json!({"type": "form", "id": "add", "action": "add", "submit": "Add", "children": [
             {"type": "textfield", "label": "Host", "name": "host",
              "placeholder": "an alias from your ssh config, or user@host"},
             {"type": "textfield", "label": "Name", "name": "name", "placeholder": "optional"},
@@ -887,7 +891,7 @@ fn add_form(ui: &Ui) -> Value {
     if let Some(e) = &ui.add_error {
         children.push(json!({"type": "text", "text": e, "tone": "bad", "size": "small"}));
     }
-    json!({"type": "card", "title": "Add an HPC",
+    json!({"type": "card", "id": "add", "title": "Add an HPC",
         "actions": [small("Cancel", "add-close", json!({}))], "children": children})
 }
 
@@ -1270,6 +1274,79 @@ mod tests {
         );
     }
 
+    /// Every node that holds state on screen, by its id path.
+    fn stateful(v: &Value, path: &str, out: &mut Vec<String>) {
+        let kind = v["type"].as_str().unwrap_or("");
+        let here = match v["id"].as_str() {
+            Some(id) => format!("{path}/{id}"),
+            None => format!("{path}/?{kind}"),
+        };
+        let holds = matches!(kind, "form" | "list" | "signin")
+            || kind == "section"
+            || (kind == "card" && v["collapsible"] == true);
+        if holds {
+            assert!(v["id"].is_string(), "{here}: a {kind} without an id");
+            out.push(here.clone());
+        }
+        if let Some(kids) = v["children"].as_array() {
+            for k in kids {
+                stateful(k, &here, out);
+            }
+        }
+    }
+
+    #[test]
+    fn state_on_screen_follows_each_hpc_not_its_place() {
+        let hpc = |id: &str, name: &str| Row {
+            id: id.into(),
+            name: name.into(),
+            host: Some(name.into()),
+            kind: Kind::Slurm,
+            master: Some(Master::App),
+            checked_ms: Some(1),
+            project: "Account: lab-a".into(),
+            jobs: Jobs {
+                queue_ms: Some(1),
+                queue: parse_squeue(
+                    "1|1|N/A|RUNNING|None|node-1|1:00:00|N/A|0:10|4|8G|/home/u/proj|r\n",
+                )
+                .0,
+                ..Jobs::default()
+            },
+            ..Row::default()
+        };
+        let ui = Ui {
+            editing: Some(("b".into(), "project".into(), NOW)),
+            adding: true,
+            ..Ui::default()
+        };
+        let ids = |rows: Vec<Row>| {
+            let t = screen(&screen_with(rows, ui.clone()));
+            check(&t);
+            let mut out = Vec::new();
+            stateful(&t["root"], "", &mut out);
+            out
+        };
+        let before = ids(vec![hpc("a", "alpha"), hpc("b", "gpu-cluster")]);
+        // b's edit form and its open state keep b's ids after a is removed
+        // and c added above it.
+        let after = ids(vec![hpc("c", "lab-server"), hpc("b", "gpu-cluster")]);
+        let of_b = |v: &[String]| -> Vec<String> {
+            v.iter().filter(|p| p.contains("/hpc-b")).cloned().collect()
+        };
+        assert_eq!(of_b(&before), of_b(&after));
+        assert!(of_b(&after)
+            .iter()
+            .any(|p| p.ends_with("/hpc-b/notes/project-edit")));
+        assert!(of_b(&after)
+            .iter()
+            .any(|p| p.ends_with("/hpc-b/notes/about")));
+        assert!(after.iter().any(|p| p.ends_with("/add/add")));
+        assert!(after.iter().any(|p| p.ends_with("/hpc-b/jobs-both")));
+        let reordered = ids(vec![hpc("b", "gpu-cluster"), hpc("c", "lab-server")]);
+        assert_eq!(of_b(&reordered), of_b(&after));
+    }
+
     #[test]
     fn running_then_waiting_then_newest_finished() {
         let (queue, _) = parse_squeue(
@@ -1405,6 +1482,19 @@ mod tests {
                 assert!(st["text"].is_string(), "{at}: status");
             }
         }
+        // Ids keep a node's state on screen; a repeated one among
+        // siblings falls back to place, so it must not happen.
+        if let Some(kids) = v["children"].as_array() {
+            let mut seen = std::collections::BTreeSet::new();
+            for k in kids {
+                if let Some(id) = k.get("id") {
+                    let id = id
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{at}: id not a string"));
+                    assert!(seen.insert(id.to_string()), "{at}: id {id} twice");
+                }
+            }
+        }
         if kind == "form" {
             if let Some(c) = v.get("cancel") {
                 assert!(
@@ -1441,6 +1531,8 @@ mod tests {
         let mut problems = Vec::new();
         host_check(&t["root"], "root", 0, &mut problems);
         assert!(problems.is_empty(), "{problems:#?}");
+        // Every node that holds state on screen has an id.
+        stateful(&t["root"], "", &mut Vec::new());
         let text = t.to_string();
         assert!(text.len() < 256 << 10, "{} bytes", text.len());
         assert!(nodes(t) < 5000, "{} nodes", nodes(t));

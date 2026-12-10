@@ -1,6 +1,6 @@
 id = "hpc"
 name = "HPC"
-version = "0.1.0"
+version = "0.1.1"
 summary = "The clusters and servers a project may use for compute: notes on each, whether each is connected, and Slurm jobs."
 description = "Lists the HPCs (clusters or plain servers) this project may use, with two notes on each: one about the HPC, shared by every project that uses it and kept on the HPC itself (~/.chimaera/hpc-about.md in your home there), and one for this project. Connect opens an ordinary ssh connection that agents share, so nobody signs in twice; if ssh asks for a password or a code, you answer it in the view and only ssh sees it. Nothing is installed on the HPC and your ssh config is not changed. The view shows your Slurm jobs there: running and waiting in plain words, and what finished jobs used against what they asked for. Agents get the list, the notes and the ssh command, and write down what the next chat needs; they work in their own terminals. Nothing reaches another host unless you click Connect, or the view or an agent reads over a connection that is already open. ssh and sh can run any command on this machine, so switching this plugin on gives it as much power as a shell; it runs only the reads, the note's save, Cancel and the log lookup it shows you."
 homepage = "https://github.com/martinappberg/chimaera-plugin-hpc"
